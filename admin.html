@@ -1,2013 +1,2468 @@
-/**
- * BackCode.gs — miyanli_skin.care 後台管理 API
- *
- * 需要設定的指令碼屬性：
- * LINE_TOKEN        ← Messaging API 的 channel access token（發預約確認、完成、預留訂金通知用）
- *
- * 只有兩種身分：
- * 1. 客戶：預設密碼是 12345（見 DEFAULT_PASSWORD），登入後必須先修改。
- *    修改後系統自動寫入：ADMIN_PW_HASH、ADMIN_PW_SALT
- * 2. 開發者（萬用密碼）：在指令碼屬性寫入 TEST_PASSWORD，
- *    用這組密碼可直接進入後台（不受客戶改過的密碼影響、不用改密碼），
- *    並且只有這個身分看得到「系統設定」分頁（寫入 LINE_TOKEN、把客戶密碼重置為 12345）。
- *    交付後想關閉萬用入口，把 TEST_PASSWORD 從指令碼屬性刪掉即可。
- *
- * 注意：此專案必須是「綁定試算表」的容器型專案（使用 getActive）。
- * 後台與預約端（Code.gs）是兩個獨立的 GAS 部署，共用同一份試算表。
- *
- * miyanli 版功能：
- * - 每次預約訂金 DEPOSIT_AMOUNT（$500）
- * - 訂金匯款後不退款，只能折抵課程或產品（DEPOSIT_NOTICE，會顯示在後台與 LINE 確認通知）
- * - 取消預約：顯示這筆有沒有使用預留訂金，由管理員選擇「轉預留訂金／折抵產品／不退還」
- * - 更改時間（延期）：列出營業時間內還能預約的時段供選擇，訂金與狀態不變；改完再選擇是否通知客人
- * - 收款方式選「轉帳」時要填轉帳後五碼
- * - 課程完成後：選擇是否預留訂金給下次（輸入金額、按儲存才寫入）
- * - 會員資料：新增會員時可直接設定預留訂金；預留訂金可手動修改（按儲存才寫入）
- * - 電話一律檢查格式（台灣手機 09 開頭 10 碼），並以純文字寫入，避免開頭的 0 消失
- * - 服務價格可設為「需現場評估」
- * - 系統自動寫入的備註放「系統備註」欄，和人工寫的「備註」分開
- * - LINE 通知：後台每個動作都有「通知客人」勾選框，勾了才發（Push API 會計入每月額度）
- * - 預約紀錄、會員資料、營業時間、服務項目一律「依欄位位置」讀寫，和預約端 CustomLogic.gs 完全一致，
- *   不受第一列標題文字影響（見 FIXED）
- * - 第一次部署請手動執行一次 setupMiyanliSheets()，自動補欄位
- */
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>miyanli_skin.care｜預約系統管理</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@500;600&display=swap" rel="stylesheet">
 
-var SHEETS = {
-  hours: '營業時間',
-  services: '服務項目',
-  bookings: '預約紀錄',
-  members: '會員資料'
-};
-
-var STUDIO_NAME = 'miyanli_skin.care';
-
-// 每次預約的訂金
-var DEPOSIT_AMOUNT = 500;
-
-// 預留訂金上限（防止輸入錯誤，例如多打一個 0）
-var MAX_RESERVE = 20000;
-
-// 服務價格 0 = 需現場評估（預約端規則：價格欄填 0 才會顯示「需現場評估」，填文字會被當成資料不完整而不顯示）
-var PRICE_ONSITE = '需現場評估';
-
-/*
- * 固定欄位（依位置，和預約端 CustomLogic.gs 寫入的順序一致；第一列標題寫什麼都沒關係）。
- * 程式裡用這些名稱取值，例如 row['狀態'] 永遠是第 9 欄。
- */
-var FIXED = {
-  hours: ['日期', '預約時段', '備註'],
-  services: ['服務名稱', '價格', '課程分鐘', '緩衝分鐘', '狀態'],
-  // 預約紀錄 1~13 欄：第 12 欄是匯款後五碼，用預留訂金時寫「預留扣抵」
-  bookings: [
-    '預約編號', '日期', '時間', '服務', '價格', '姓名', '電話',
-    'LINE UID', '狀態', '建立時間', '備註', '訂金後五碼', '占用分鐘'
-  ],
-  // 會員資料 1~9 欄：第 7 欄只放人工備註，系統紀錄寫第 9 欄
-  members: [
-    '姓名', '電話', 'LINE UID', '訂金匯款後五碼', '首次預約日期',
-    '建立時間', '備註', '預留訂金', '系統紀錄'
-  ]
-};
-
-// 預約端用預留訂金時，第 12 欄寫的文字
-var USED_RESERVE_MARK = '預留扣抵';
-
-// 欄位名稱：前面是固定欄位，後面是後台自己加在預約紀錄最後面的欄位（依標題找）
-var COL = {
-  uid: 'LINE UID',
-  mReserve: '預留訂金',
-  mLog: '系統紀錄',
-  bkLast5: '訂金後五碼',
-  bkDepositAction: '訂金處理',     // 取消時的選擇：轉預留訂金／折抵產品／不退還
-  bkReserveAfter: '完成後預留',    // 完成後轉成下次預留訂金的金額（空白＝還沒處理，0＝不預留）
-  bkSysNote: '系統備註',
-  bkPay: '付款方式',
-  bkPayLast5: '轉帳後五碼'         // 收款方式選「轉帳」時填寫（和訂金後五碼分開）
-};
-
-var DEPOSIT_ACTIONS = ['轉預留訂金', '折抵產品', '不退還'];
-
-// 訂金注意事項：顯示在後台取消對話框、LINE 預約確認通知
-var DEPOSIT_NOTICE = '訂金匯款後恕不退款，可折抵課程或產品。';
-
-var STATUS_PENDING = '待確認';
-var STATUS_CONFIRM = '已預約';
-var STATUS_DONE = '已完成';
-var STATUS_CANCEL = '已取消';
-
-// 收款方式（預約紀錄的「付款方式」欄）
-var PAY_METHODS = ['刷卡', '現金', '轉帳'];
-
-// 管理員可以在後台「系統設定」寫入的指令碼屬性（白名單；
-// 密碼雜湊等安全相關的屬性不在名單內，也不會被讀出來）
-var EDITABLE_PROPS = [
-  {
-    key: 'LINE_TOKEN',
-    label: 'LINE Channel access token',
-    hint: '發「預約已確認」「課程完成」「預留訂金」LINE 通知用（LINE Developers → Messaging API → Channel access token）'
-  }
-];
-
-// 程式版本：用瀏覽器打開後台網頁應用程式網址（.../exec）會看到這個字串，
-// 用來確認「新版有沒有真的部署上去」。
-var ADMIN_CODE_VERSION = 'miyanli-2026-12-29a';
-
-var MAX_FAILS = 5;
-var LOCK_SECONDS = 600;
-
-// LINE 卡片配色（若 FlexMessages.gs 有自己的品牌色，改成一樣的即可）
-var FLEX = {
-  primary: '#6F4E37',
-  lightAccent: '#EBDCC3',
-  light: '#FFFFFF',
-  background: '#F7F1E6',
-  line: '#E0D0B8',
-  label: '#8A7260',
-  text: '#4A3B30'
-};
-
-
-/* ---------- Web API ---------- */
-
-function doGet() {
-  return ContentService.createTextOutput('ok ' + ADMIN_CODE_VERSION);
+<style>
+:root {
+  color-scheme: light;
+  --bg: #F6EFE4;
+  --card: #FFFCF7;
+  --pill: #EDE2D0;
+  --ink: #4B3426;
+  --mute: #8A7564;
+  --line: #E0D0B8;
+  --warn: #A8741A;
+  --ok: #5F7355;
+  --bad: #A8473B;
+  --serif: "Noto Serif TC", "Songti TC", serif;
 }
 
-function doPost(e) {
-  var out;
+* {
+  box-sizing: border-box;
+}
 
+html {
+  min-height: 100%;
+  background: var(--bg);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 15px/1.65 system-ui, -apple-system, BlinkMacSystemFont,
+    "PingFang TC", "Noto Sans TC", sans-serif;
+}
+
+button, input, select, textarea {
+  box-sizing: border-box;
+  font: inherit;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
+main {
+  width: 100%;
+  max-width: 560px;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 22px 16px 110px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* 品牌標題 */
+.top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 26px;
+}
+
+.logo {
+  font-family: var(--serif);
+  font-size: 19px;
+  letter-spacing: .32em;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.logo small {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  letter-spacing: .2em;
+  color: var(--mute);
+  font-family: system-ui, sans-serif;
+}
+
+/* 登入 / 修改密碼 */
+#login,
+#pwscreen {
+  padding-top: 46px;
+}
+
+#login > .logo,
+#pwscreen > .logo {
+  padding: 0 4px 20px;
+}
+
+#login .card,
+#pwscreen .card {
+  margin-top: 12px;
+}
+
+/* 標題 */
+h1 {
+  font: 600 28px/1.35 var(--serif);
+  margin: 0 0 8px;
+  letter-spacing: .04em;
+  color: var(--ink);
+}
+
+.sub {
+  color: var(--mute);
+  margin: 0 0 22px;
+  font-size: 14px;
+  line-height: 1.8;
+}
+
+/* 頁籤 */
+.pills {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 3px 2px 9px;
+  margin: 0 0 18px;
+  scrollbar-width: none;
+}
+
+.pills::-webkit-scrollbar {
+  display: none;
+}
+
+.pill {
+  flex: 0 0 auto;
+  padding: 10px 17px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: var(--pill);
+  color: var(--ink);
+  font-size: 14px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .2s, color .2s;
+}
+
+.pill.on {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--card);
+}
+
+.pill.s {
+  padding: 7px 13px;
+  font-size: 13px;
+}
+
+/* 卡片框線 */
+.card {
+  min-width: 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 18px;
+  margin-bottom: 14px;
+  box-shadow: 0 2px 8px rgba(75, 52, 38, .04);
+}
+
+/* 橫向排列 */
+.row {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sp {
+  justify-content: space-between;
+}
+
+.mute {
+  color: var(--mute);
+  font-size: 13px;
+}
+
+/* 表單 */
+input,
+select,
+textarea {
+  min-width: 0;
+  max-width: 100%;
+  padding: 11px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 16px;
+  font-family: inherit;
+  outline: none;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--mute);
+  box-shadow: 0 0 0 3px rgba(138, 117, 100, .12);
+}
+
+input.w {
+  flex: 1 1 160px;
+  width: 100%;
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  margin-top: 10px;
+  line-height: 1.7;
+}
+
+/* 按鈕 */
+.b {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 16px;
+  border: 1px solid var(--ink);
+  border-radius: 99px;
+  background: var(--ink);
+  color: var(--card);
+  font-size: 14px;
+  font-family: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.b.g {
+  background: var(--card);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.b.d {
+  background: var(--card);
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.b.sm {
+  padding: 7px 12px;
+  font-size: 13px;
+}
+
+button:disabled {
+  opacity: .4;
+  cursor: default;
+}
+
+/* 狀態標籤 */
+.tag {
+  display: inline-block;
+  flex: 0 0 auto;
+  font-size: 12px;
+  padding: 2px 10px;
+  border-radius: 99px;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+
+.t-待確認 {
+  color: var(--warn);
+}
+
+.t-已預約 {
+  color: var(--ok);
+}
+
+.t-已取消 {
+  color: var(--mute);
+}
+
+/* 預約項目 */
+.bk {
+  padding: 15px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.bk:first-child {
+  padding-top: 2px;
+}
+
+.bk:last-child {
+  border: 0;
+  padding-bottom: 0;
+}
+
+.bk.x {
+  opacity: .6;
+}
+
+.bk .row {
+  gap: 8px;
+}
+
+.bk a {
+  color: var(--ink);
+  text-decoration-color: var(--line);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+
+.bk .mute {
+  margin-top: 4px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+
+.dh {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--serif);
+  font-weight: 600;
+  margin: 20px 0 7px;
+}
+
+.dh.now {
+  color: var(--warn);
+}
+
+.none {
+  margin: 8px 0 2px;
+  padding: 10px 0;
+}
+
+/* 日期導覽 */
+.nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.nav b {
+  font-family: var(--serif);
+  font-size: 16px;
+  text-align: center;
+}
+
+.nav button.r {
+  flex: 0 0 38px;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 21px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* 月曆 */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 5px;
+  text-align: center;
+}
+
+.wh {
+  font-size: 12px;
+  color: var(--mute);
+  padding: 5px 0;
+}
+
+.c {
+  width: 100%;
+  min-width: 0;
+  aspect-ratio: 1 / 1.05;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.c b {
+  font-weight: 500;
+  font-size: 15px;
+}
+
+.c i {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--mute);
+  min-height: 15px;
+  line-height: 15px;
+}
+
+.c i.n {
+  background: var(--pill);
+  color: var(--ink);
+  border-radius: 99px;
+  padding: 0 7px;
+}
+
+.c i.p {
+  background: var(--warn);
+  color: #fff;
+}
+
+.c.today b {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.c.sel {
+  background: var(--ink);
+  color: var(--card);
+}
+
+.c.sel i {
+  color: var(--card);
+}
+
+.c.sel i.n {
+  background: var(--card);
+  color: var(--ink);
+}
+
+.c.dy {
+  box-shadow: inset 0 -3px 0 var(--warn);
+}
+
+.c:disabled {
+  opacity: .25;
+  cursor: default;
+}
+
+/* 時段選擇 */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.chip {
+  padding: 9px 14px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 14px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.chip.on {
+  background: var(--ink);
+  color: var(--card);
+  border-color: var(--ink);
+}
+
+/* 服務價格欄位 */
+.f3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  margin: 14px 0;
+}
+
+.f3 label {
+  display: block;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--mute);
+}
+
+.f3 input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-top: 5px;
+  padding: 10px 7px;
+}
+
+/* 底部儲存列 */
+.bar {
+  position: fixed;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: rgba(255, 252, 247, .96);
+  border-top: 1px solid var(--line);
+  box-shadow: 0 -4px 18px rgba(75, 52, 38, .07);
+  backdrop-filter: blur(12px);
+}
+
+.bar .b {
+  display: flex;
+  width: 100%;
+  max-width: 528px;
+  margin: 0 auto;
+  padding: 13px;
+}
+
+/* 提示訊息 */
+#toast {
+  position: fixed;
+  left: 50%;
+  top: calc(14px + env(safe-area-inset-top, 0px));
+  transform: translateX(-50%);
+  background: var(--ink);
+  color: var(--card);
+  padding: 11px 20px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  font-size: 14px;
+  max-width: calc(100% - 32px);
+  z-index: 20;
+  box-shadow: 0 5px 20px rgba(0, 0, 0, .12);
+  text-align: center;
+}
+
+a {
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--warn);
+  outline-offset: 3px;
+}
+
+/* 營業時間清單：時段旁的刪除 × */
+.chip.x {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 7px 6px 13px;
+  cursor: default;
+}
+
+.chip.x button {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--pill);
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.hl {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.hl:last-child {
+  border: 0;
+  padding-bottom: 0;
+}
+
+.hl .hd {
+  font-family: var(--serif);
+  font-weight: 600;
+}
+
+.hl .chips {
+  margin: 8px 0 0;
+}
+
+.t-已完成 {
+  color: #5E6B8C;
+}
+
+.sysnote {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--mute);
+}
+
+/* 剩餘堂數 */
+.credit {
+  font-family: var(--serif);
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1;
+  margin: 0 3px;
+}
+
+.card select {
+  flex: 1 1 150px;
+}
+
+/* 密碼欄＋顯示密碼的眼睛 */
+.pwf {
+  position: relative;
+  display: block;
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.pwf input {
+  width: 100%;
+  padding-right: 46px;
+}
+
+.pwf .eye {
+  position: absolute;
+  top: 50%;
+  right: 5px;
+  transform: translateY(-50%);
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--mute);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pwf .eye[aria-pressed="true"] {
+  color: var(--ink);
+}
+
+.pwf .eye svg {
+  width: 20px;
+  height: 20px;
+}
+
+.pwf .eye .slash {
+  display: none;
+}
+
+.pwf .eye[aria-pressed="true"] .slash {
+  display: inline;
+}
+
+/* 訂金注意事項 */
+.notice {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--warn);
+  border-left-width: 4px;
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.notice b {
+  display: block;
+  color: var(--warn);
+  font-size: 13px;
+}
+
+/* 訂金 */
+.dep {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.dep b {
+  font-weight: 600;
+}
+
+.money {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 140px;
+  min-width: 0;
+}
+
+.money span {
+  color: var(--mute);
+}
+
+.money input {
+  width: 100%;
+  padding: 8px 10px;
+}
+
+.rsv {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+}
+
+.rsv .row {
+  margin-top: 6px;
+}
+
+.unsaved {
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--mute);
+  cursor: pointer;
+}
+
+.lbl input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--ink);
+}
+
+.bind {
+  font-size: 12px;
+}
+
+/* 對話框（取消預約、課程完成） */
+#dlg {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  background: rgba(75, 52, 38, .32);
+}
+
+#dlg .card {
+  width: 100%;
+  max-width: 528px;
+  margin: 0;
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+}
+
+#dlg h2 {
+  font: 600 19px/1.4 var(--serif);
+  margin: 0 0 6px;
+}
+
+.opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.opt input {
+  width: 18px;
+  height: 18px;
+  margin: 3px 0 0;
+  flex: 0 0 auto;
+  accent-color: var(--ink);
+}
+
+.opt small {
+  display: block;
+  color: var(--mute);
+  font-size: 12px;
+}
+
+@media (min-width: 600px) {
+  #dlg {
+    align-items: center;
+  }
+}
+
+/* 更改時間：可預約時段清單 */
+.slots {
+  max-height: 46vh;
+  overflow: auto;
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+/* 手機版 */
+@media (max-width: 380px) {
+  main {
+    padding: 18px 12px 105px;
+  }
+
+  .card {
+    padding: 14px;
+    border-radius: 15px;
+  }
+
+  .pill {
+    padding: 9px 13px;
+  }
+
+  .f3 {
+    gap: 6px;
+  }
+
+  .f3 input {
+    font-size: 15px;
+    padding: 9px 5px;
+  }
+
+  .bk .row.sp {
+    align-items: flex-start;
+  }
+}
+</style>
+</head>
+
+<body>
+<main>
+
+<div id="login">
+  <div class="logo">miyanli<small>skin.care｜預約系統管理</small></div>
+  <div class="card" style="margin-top:28px">
+    <p class="mute" style="margin-top:0">輸入後台密碼</p>
+    <div class="row">
+      <span class="pwf"><input id="pw" type="password" autocomplete="current-password" placeholder="密碼"><button type="button" class="eye" aria-label="顯示密碼" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button></span>
+      <button class="b" id="go">登入</button>
+    </div>
+    <p id="lerr" style="margin:12px 0 0;font-size:13px;line-height:1.7;white-space:pre-line;color:var(--bad)"></p>
+  </div>
+</div>
+
+<!-- 修改密碼（第一次用預設密碼登入時強制出現；登入後也可從右上角進入） -->
+<div id="pwscreen" hidden>
+  <div class="logo">miyanli<small>skin.care｜預約系統管理</small></div>
+  <div class="card" style="margin-top:28px">
+    <p id="pwtitle" style="margin:0 0 4px;font-weight:600"></p>
+    <p class="mute" id="pwhint" style="margin-top:0"></p>
+
+    <div id="pw-old-wrap">
+      <p class="mute">目前的密碼</p>
+      <span class="pwf" style="margin-bottom:12px"><input id="pw-old" type="password" autocomplete="current-password"><button type="button" class="eye" aria-label="顯示密碼" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button></span>
+    </div>
+
+    <div id="pw-code-wrap" hidden>
+      <p class="mute">設定碼（請到試算表「後台設定」分頁，複製 B1 儲存格）</p>
+      <input id="pw-code" style="width:100%;margin-bottom:12px" autocomplete="off">
+    </div>
+
+    <p class="mute">新密碼（至少 8 個字元）</p>
+    <span class="pwf" style="margin-bottom:12px"><input id="pw-new" type="password" autocomplete="new-password"><button type="button" class="eye" aria-label="顯示密碼" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button></span>
+
+    <p class="mute">確認新密碼</p>
+    <span class="pwf" style="margin-bottom:14px"><input id="pw-new2" type="password" autocomplete="new-password"><button type="button" class="eye" aria-label="顯示密碼" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg></button></span>
+
+    <div class="row">
+      <button class="b" id="pw-save">儲存</button>
+      <button class="b g" id="pw-cancel" hidden>取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="app" hidden>
+  <div class="top">
+    <div class="logo">miyanli<small>skin.care｜預約系統管理</small></div>
+    <div class="row">
+      <button class="b g sm" id="chg">修改密碼</button>
+      <button class="b g sm" id="out">登出</button>
+    </div>
+  </div>
+
+  <div id="testbar" hidden style="margin:0 0 14px;padding:9px 14px;border:1px solid var(--warn);border-radius:12px;color:var(--warn);font-size:13px">
+    萬用密碼登入中（開發者）：可使用「系統設定」，客戶看不到這個分頁。
+  </div>
+
+  <h1 id="title"></h1>
+  <p class="sub" id="subt"></p>
+  <div class="mute" id="synced" style="margin:-14px 0 14px;font-size:12px"></div>
+
+  <div class="pills" id="tabs">
+    <button class="pill on" data-t="bookings">預約系統</button>
+    <button class="pill" data-t="hours">營業時間</button>
+    <button class="pill" data-t="services">服務項目</button>
+    <button class="pill" data-t="members">會員資料</button>
+    <button class="pill" data-t="settings" id="tabSettings" hidden>系統設定</button>
+  </div>
+
+  <section id="p-bookings">
+    <div class="row sp">
+      <div class="row" id="modes">
+        <button class="pill s on" data-m="day">日</button>
+        <button class="pill s" data-m="week">週</button>
+        <button class="pill s" data-m="month">月</button>
+      </div>
+      <select id="bf">
+        <option value="all">全部狀態</option>
+        <option>待確認</option>
+        <option>已預約</option>
+        <option>已完成</option>
+        <option>已取消</option>
+      </select>
+    </div>
+
+    <div class="nav">
+      <button class="r" id="bp" aria-label="上一個">‹</button>
+      <div class="row">
+        <b id="blabel"></b>
+        <button class="b g sm" id="bt">今天</button>
+      </div>
+      <button class="r" id="bn" aria-label="下一個">›</button>
+    </div>
+
+    <div class="card" id="bview"></div>
+  </section>
+
+  <section id="p-hours" hidden>
+    <div class="card">
+      <div class="nav" style="margin-top:0">
+        <button class="r" id="hp" aria-label="上個月">‹</button>
+        <b id="hlabel"></b>
+        <button class="r" id="hn" aria-label="下個月">›</button>
+      </div>
+
+      <div id="hgrid"></div>
+
+      <div class="row" id="hsel" style="margin-top:16px">
+        <span class="mute">快速選取</span>
+        <button class="pill s" data-s="wk">平日</button>
+        <button class="pill s" data-s="we">週末</button>
+        <button class="pill s" data-s="all">整月</button>
+        <button class="pill s" data-s="clear">清除</button>
+      </div>
+
+      <p class="mute" style="margin:12px 0 0">
+        格子上的數字是當天時段數，「休」是休息，底線是尚未儲存。
+      </p>
+    </div>
+
+    <div class="card" id="hed" hidden>
+      <b id="hcount"></b>
+      <div class="chips" id="hchips"></div>
+      <div class="row">
+        <input type="time" id="hT">
+        <button class="b g sm" id="hAdd">加入新時段</button>
+      </div>
+      <div class="row" style="margin-top:16px">
+        <button class="b" id="hApply">套用到所選日期</button>
+        <button class="b g" id="hOff">設為休息</button>
+        <button class="b g d" id="hDel">刪除所選時段</button>
+      </div>
+      <p class="mute" style="margin:10px 0 0">
+        「套用」會把所選日期換成上面選的時段；「刪除所選時段」只拿掉選到的時段，其他時段保留。
+      </p>
+    </div>
+    <div class="card">
+      <b>本月所有時段</b>
+      <p class="mute" style="margin:4px 0 8px">按時段旁的 × 可以刪除單一時段，刪除後記得按下方「儲存營業時間」。</p>
+      <div id="hlist"></div>
+      <div class="row" id="hSaveRow" style="margin-top:14px" hidden>
+        <button class="b" id="hSave">儲存營業時間</button>
+        <button class="b g" id="hUndo">放棄修改</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="p-services" hidden>
+    <div class="row" style="margin-bottom:14px" id="sf">
+      <button class="pill s on" data-f="all">全部</button>
+      <button class="pill s" data-f="on">啟用中</button>
+      <button class="pill s" data-f="off">已停用</button>
+      <span style="flex:1"></span>
+      <button class="b sm" id="sAdd">新增服務</button>
+    </div>
+    <div id="slist"></div>
+  </section>
+
+  <section id="p-members" hidden>
+    <div class="card">
+      <b>新增會員</b>
+      <p class="mute" style="margin:2px 0 12px">舊客人建檔用。LINE 先不用填，客人下次用 LINE 預約時，電話和姓名對上就會自動綁定。</p>
+      <div class="row">
+        <input id="mn" class="w" placeholder="姓名" autocomplete="off">
+        <input id="mp" class="w" type="tel" inputmode="tel" placeholder="手機 09xxxxxxxx" autocomplete="off">
+      </div>
+      <p id="mpErr" class="unsaved" style="margin:6px 0 0" hidden></p>
+      <div class="row" style="margin-top:12px">
+        <label class="lbl"><input type="checkbox" id="mHasRsv"> 有預留訂金</label>
+        <label class="money" id="mRsvWrap" hidden><span>$</span><input id="mRsv" type="number" inputmode="numeric" min="0" step="1"></label>
+        <span style="flex:1"></span>
+        <button class="b" id="mAdd">新增會員</button>
+      </div>
+    </div>
+    <input id="mq" style="width:100%;margin-bottom:14px" placeholder="搜尋姓名或電話">
+    <div id="mlist"></div>
+  </section>
+
+  <section id="p-settings" hidden>
+
+    <div class="card">
+      <p class="mute" style="margin:0">
+        這個分頁只有用萬用密碼（TEST_PASSWORD）登入才看得到，客戶看不到。
+        這裡只能寫入後台這個專案的指令碼屬性，內容只寫入、不會再顯示完整值；
+        前台專案（CHANNEL_ACCESS_TOKEN 等）是另一個 GAS 專案，請在它自己的「專案設定」修改。
+      </p>
+    </div>
+
+    <div id="plist"></div>
+
+    <div class="card">
+      <b>重置客戶的後台登入密碼</b>
+      <p class="mute" style="margin:4px 0 12px">
+        把客戶的後台登入密碼重置為初始密碼 12345，客戶重新用 12345 登入並自行修改。
+        第一次修改時需要試算表「後台設定」分頁 B1 的設定碼。重置後，客戶目前的登入會被登出。
+      </p>
+      <button class="b g sm d" id="sReset">重置為初始密碼 12345</button>
+    </div>
+
+  </section>
+
+  <div class="bar" id="bar" hidden>
+    <button class="b" id="save"></button>
+  </div>
+</div>
+
+<div id="dlg" hidden role="dialog" aria-modal="true" aria-labelledby="dlgT">
+  <div class="card">
+    <h2 id="dlgT"></h2>
+    <div id="dlgB"></div>
+    <div class="row" style="margin-top:16px">
+      <button class="b" id="dlgOk"></button>
+      <button class="b g" id="dlgNo"></button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" hidden></div>
+</main>
+
+<script>
+// 貼上「後台」GAS 專案的網頁應用程式網址（…/exec），不是預約端的網址
+const GAS_URL = "https://script.google.com/macros/s/AKfycbwYNLXJBfPqZE4PuSslVr_fV-N4b4ofWyOV_-ur1-ER2yEFKjzOy2kyt7MP0fnqBVLo/exec";
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({
+  "&":"&amp;",
+  "<":"&lt;",
+  ">":"&gt;",
+  '"':"&quot;",
+  "'":"&#39;"
+}[c]));
+
+const WN = "日一二三四五六";
+const D = s => new Date(s + "T00:00:00Z");
+const fmt = d => d.toISOString().slice(0,10);
+const add = (s,n) => {
+  const d = D(s);
+  d.setUTCDate(d.getUTCDate()+n);
+  return fmt(d);
+};
+const wd = s => D(s).getUTCDay();
+const today = () => new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Taipei"});
+const short = s => `${+s.slice(5,7)}/${+s.slice(8)}`;
+const md = s => `${short(s)}（${WN[wd(s)]}）`;
+const mStart = s => s.slice(0,8)+"01";
+const addMonth = (s,n) => {
+  const d = D(mStart(s));
+  d.setUTCMonth(d.getUTCMonth()+n);
+  return fmt(d);
+};
+const mDays = ms => new Date(Date.UTC(+ms.slice(0,4),+ms.slice(5,7),0)).getUTCDate();
+const dayOf = (ms,d) => ms.slice(0,8)+String(d).padStart(2,"0");
+const fixPhone = p => /^9\d{8}$/.test(p) ? "0"+p : p;
+
+// 電話統一格式：只接受台灣手機 09 開頭 10 碼（和後端 normPhone_ 相同規則）
+function normPhone(raw) {
+  let p = String(raw || "").replace(/[\s\-()（）]/g, "");
+  if (p.startsWith("+886")) p = "0" + p.slice(4);
+  else if (/^886\d{9}$/.test(p)) p = "0" + p.slice(3);
+  else if (/^9\d{8}$/.test(p)) p = "0" + p;
+  return /^09\d{8}$/.test(p) ? p : "";
+}
+
+const isNum = v => /^[\d,.]+$/.test(String(v ?? "").trim()) && String(v).trim()!=="";
+// 預約端規則：價格 0 = 需現場評估
+const isOnsite = p => { const s=String(p ?? "").trim(); return s==="需現場評估" || (isNum(s) && +s.replace(/,/g,"")===0); };
+const priceText = p => { const s=String(p ?? "").trim(); return !s ? "—" : isOnsite(s) ? "需現場評估" : isNum(s) ? "$"+s : s; };
+const money = v => parseInt(String(v ?? "").replace(/[^\d]/g,""),10) || 0;
+const mLabel = ms => `${ms.slice(0,4)} 年 ${+ms.slice(5,7)} 月`;
+
+// 登入狀態：只存後端發的 session，不再存密碼
+let session = "";
+try {
+  session = sessionStorage.getItem("session") || "";
+  sessionStorage.removeItem("pw"); // 清掉舊版存的明文密碼
+} catch(e) {}
+
+let S = {hours:[],services:[],bookings:[],members:[],depositAmount:500,priceOnsite:"需現場評估",depositNotice:"訂金匯款後恕不退款，可折抵課程或產品。"};
+let svc = [], dirty = new Map(), tab = "bookings", tt;
+const rsvDraft = new Map();   // 會員預留訂金：輸入了但還沒按儲存
+
+const TITLES = {
+  bookings:["預約系統","所有預約都在這裡，可切換日、週、月檢視。按「取消／改期」可以更改時間或取消，取消時決定訂金怎麼處理，完成後可以預留訂金給下次。"],
+  hours:["營業時間","點選日期，挑好時段，一次套用到多天。改完記得按「儲存營業時間」。"],
+  services:["服務項目","調整服務的價格與時間；勾選「需現場評估」會存成價格 0。預約頁有 5 分鐘快取，改完最多 5 分鐘後客人才會看到。"],
+  members:["會員資料","客人的聯絡方式、預留訂金，以及你自己的備註。"],
+  settings:["系統設定","管理員專用：寫入通知用的金鑰（指令碼屬性）。"]
+};
+
+function toast(m) {
+  const t = $("toast");
+  t.textContent = m;
+  t.hidden = false;
+  clearTimeout(tt);
+  tt = setTimeout(()=>t.hidden=true,m.length>22?5500:2800);
+}
+
+/* ---------- API ---------- */
+
+// 不帶 session 的原始請求（登入用）
+async function post(action,data={}) {
+  if (GAS_URL.indexOf("http") !== 0) {
+    throw new Error("請先在 admin.html 設定 GAS_URL");
+  }
+  let res;
   try {
-    if (!e || !e.postData || !e.postData.contents) {
-      throw new Error('缺少請求內容');
-    }
-
-    var req = JSON.parse(e.postData.contents);
-
-    if (req.action === 'login') {
-      out = login_(req);
-    } else {
-      authenticate_(req);
-      out = route_(req);
-    }
-  } catch (err) {
-    out = {
-      ok: false,
-      error: String(err.message || err),
-      code: err && err.code
-    };
-  }
-
-  // 每個回應都帶上程式版本，後台登入畫面會顯示，用來確認網址連到的是不是新版
-  out.v = ADMIN_CODE_VERSION;
-
-  return ContentService
-    .createTextOutput(JSON.stringify(out))
-    .setMimeType(ContentService.MimeType.JSON);
-}
-
-
-/* ---------- 登入驗證（預設密碼 + 登入後修改） ---------- */
-
-/*
- * 初始密碼是 DEFAULT_PASSWORD（12345）。
- *
- * - 用預設密碼登入後，只能做「修改密碼」，其他功能一律被擋（MUST_CHANGE）。
- * - 第一次把密碼從預設改掉時，要輸入試算表「後台設定」分頁 B1 的設定碼，
- *   證明修改的人看得到這份試算表，避免知道預設密碼的陌生人搶先改掉。
- * - 新密碼以「加鹽雜湊」存進指令碼屬性 ADMIN_PW_HASH / ADMIN_PW_SALT。
- * - 登入成功後發 session（6 小時），之後的請求帶 session；
- *   舊版每次請求帶 pw 的方式仍可使用。
- * - 忘記密碼：在 Apps Script 編輯器手動執行 resetPassword_()，會回到預設密碼。
- */
-
-var DEFAULT_PASSWORD = '12345';
-var SETUP_SHEET = '後台設定';
-var REQUIRE_SETUP_CODE = true;   // 設為 false 則不需要設定碼（知道預設密碼的人就能改密碼）
-var MIN_PW_LEN = 8;
-var MAX_PW_LEN = 100;
-var SESSION_SECONDS = 21600;     // CacheService 上限 6 小時
-
-// 使用預設密碼期間，只允許這些動作
-var ALLOWED_WHEN_DEFAULT = ['whoami', 'logout', 'changePassword'];
-
-function fail_(msg, code) {
-  var e = new Error(msg);
-  e.code = code;
-  return e;
-}
-
-/**
- * 固定時間字串比較，避免從回應時間推測密碼 / 設定碼。
- */
-function safeEqual_(a, b) {
-  a = String(a);
-  b = String(b);
-
-  var diff = a.length ^ b.length;
-  var len = Math.max(a.length, b.length);
-
-  for (var i = 0; i < len; i++) {
-    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
-  }
-
-  return diff === 0;
-}
-
-function newCode_() {
-  return Utilities.getUuid().replace(/-/g, '').slice(0, 8).toUpperCase();
-}
-
-
-/* --- 失敗次數鎖定 --- */
-
-// 因 Apps Script 取不到來源 IP，鎖定為全域；
-// 被鎖住時可在編輯器手動執行 resetLock_() 解除。
-function checkNotLocked_() {
-  var fails = Number(CacheService.getScriptCache().get('fails') || 0);
-
-  if (fails >= MAX_FAILS) {
-    throw fail_('嘗試次數過多，請 10 分鐘後再試', 'LOCKED');
-  }
-}
-
-function addFail_() {
-  var cache = CacheService.getScriptCache();
-  var fails = Number(cache.get('fails') || 0);
-
-  cache.put('fails', String(fails + 1), LOCK_SECONDS);
-}
-
-function resetLock_() {
-  CacheService.getScriptCache().remove('fails');
-}
-
-
-/* --- 密碼儲存（加鹽雜湊） --- */
-
-function hashPw_(salt, pw) {
-  var bytes = Utilities.computeDigest(
-    Utilities.DigestAlgorithm.SHA_256,
-    salt + ':' + pw,
-    Utilities.Charset.UTF_8
-  );
-
-  return bytes.map(function (b) {
-    return ('0' + (b & 0xff).toString(16)).slice(-2);
-  }).join('');
-}
-
-/** 是否已自訂過密碼（雜湊或舊版 ADMIN_PASSWORD 任一存在）。 */
-function isCustomized_() {
-  var props = PropertiesService.getScriptProperties();
-
-  return !!(
-    (props.getProperty('ADMIN_PW_HASH') &&
-      props.getProperty('ADMIN_PW_SALT')) ||
-    props.getProperty('ADMIN_PASSWORD')
-  );
-}
-
-function usingDefault_() {
-  return !isCustomized_();
-}
-
-function verifyPassword_(pw) {
-  var props = PropertiesService.getScriptProperties();
-  var hash = props.getProperty('ADMIN_PW_HASH');
-  var salt = props.getProperty('ADMIN_PW_SALT');
-  var legacy = props.getProperty('ADMIN_PASSWORD');
-
-  pw = String(pw || '');
-
-  if (!pw) return false;
-
-  if (hash && salt) {
-    return safeEqual_(hashPw_(salt, pw), hash);
-  }
-
-  if (legacy) {
-    return safeEqual_(pw, legacy);
-  }
-
-  return safeEqual_(pw, DEFAULT_PASSWORD);
-}
-
-function validateNewPassword_(pw, confirm) {
-  if (pw.length < MIN_PW_LEN) {
-    throw fail_('新密碼至少要 ' + MIN_PW_LEN + ' 個字元', 'BAD_PASSWORD');
-  }
-
-  if (pw.length > MAX_PW_LEN) {
-    throw fail_('新密碼太長了', 'BAD_PASSWORD');
-  }
-
-  if (pw === DEFAULT_PASSWORD) {
-    throw fail_('新密碼不能和預設密碼相同', 'BAD_PASSWORD');
-  }
-
-  if (pw !== confirm) {
-    throw fail_('兩次輸入的新密碼不一致', 'BAD_PASSWORD');
-  }
-}
-
-function saveNewPassword_(pw) {
-  var props = PropertiesService.getScriptProperties();
-  var salt = Utilities.getUuid();
-
-  props.setProperties({
-    ADMIN_PW_SALT: salt,
-    ADMIN_PW_HASH: hashPw_(salt, pw)
-  });
-
-  // 舊版明文密碼不再有效
-  props.deleteProperty('ADMIN_PASSWORD');
-}
-
-
-/* --- 設定碼（證明修改密碼的人看得到這份試算表） --- */
-
-function ensureSetupCode_() {
-  var ss = getSpreadsheet_();
-  var sh = ss.getSheetByName(SETUP_SHEET) || ss.insertSheet(SETUP_SHEET);
-  var cell = sh.getRange(1, 2);
-
-  if (!String(cell.getValue()).trim()) {
-    sh.getRange(1, 1).setValue('設定碼');
-    cell.setNumberFormat('@');
-    cell.setValue(newCode_());
-    sh.getRange(2, 1).setValue(
-      '第一次修改後台密碼時輸入此設定碼；修改完成後會自動清除。'
-    );
-  }
-}
-
-function readSetupCode_() {
-  var sh = getSpreadsheet_().getSheetByName(SETUP_SHEET);
-
-  return sh ? String(sh.getRange(1, 2).getValue()).trim() : '';
-}
-
-function clearSetupCode_() {
-  var sh = getSpreadsheet_().getSheetByName(SETUP_SHEET);
-
-  if (sh) sh.getRange(1, 2).clearContent();
-}
-
-
-/* --- 登入 / 修改密碼 --- */
-
-/*
- * 萬用密碼（指令碼屬性 TEST_PASSWORD，只能在 Apps Script 專案設定裡手動寫入）：
- * - 沒設定就完全不存在；設定後可用它登入後台，不受客戶改過的密碼影響。
- * - 萬用 session 不會被要求「先修改預設密碼」；改掉或刪除這個屬性，萬用 session 立刻失效。
- */
-// 指令碼屬性貼上時常帶到前後空白／換行，輸入時也可能多一個空白，兩邊都先 trim
-function testPwValue_() {
-  return String(PropertiesService.getScriptProperties().getProperty('TEST_PASSWORD') || '').trim();
-}
-
-function verifyTestPw_(pw) {
-  var t = testPwValue_();
-
-  pw = String(pw || '').trim();
-
-  return !!(t && pw && safeEqual_(pw, t));
-}
-
-function testStamp_() {
-  var t = testPwValue_();
-
-  return t ? 'test:' + hashPw_('test', t) : '';
-}
-
-function newTestSession_() {
-  var token =
-    Utilities.getUuid().replace(/-/g, '') +
-    Utilities.getUuid().replace(/-/g, '');
-
-  CacheService.getScriptCache()
-    .put('sess:' + token, testStamp_(), SESSION_SECONDS);
-
-  return token;
-}
-
-function isTestSession_(req) {
-  var stamp = CacheService.getScriptCache().get('sess:' + String(req.session || ''));
-
-  return !!(stamp && stamp.indexOf('test:') === 0);
-}
-
-function login_(req) {
-  checkNotLocked_();
-
-  if (verifyTestPw_(req.pw || req.password)) {
-    CacheService.getScriptCache().remove('fails');
-
-    return {
-      ok: true,
-      session: newTestSession_(),
-      mustChange: false,
-      requireSetupCode: false,
-      testMode: true
-    };
-  }
-
-  if (!verifyPassword_(req.pw || req.password)) {
-    addFail_();
-    throw fail_('密碼錯誤', 'BAD_PASSWORD');
-  }
-
-  CacheService.getScriptCache().remove('fails');
-
-  var def = usingDefault_();
-  var needCode = def && REQUIRE_SETUP_CODE;
-
-  // 預設密碼期間，先準備好設定碼讓使用者去試算表查看
-  if (needCode) {
-    withLock_(function () {
-      ensureSetupCode_();
+    res = await fetch(GAS_URL,{
+      method:"POST",
+      body:JSON.stringify({action,...data})
     });
+  } catch(e) {
+    throw new Error("連不到後端（網路或網址錯誤）");
   }
-
-  return {
-    ok: true,
-    session: newSession_(),
-    mustChange: def,
-    requireSetupCode: needCode
-  };
-}
-
-function changePassword_(r) {
-  checkNotLocked_();
-
-  if (!verifyPassword_(r.oldPassword)) {
-    addFail_();
-    throw fail_('目前的密碼不正確', 'BAD_PASSWORD');
-  }
-
-  // 第一次從預設密碼改掉：需要設定碼
-  if (usingDefault_() && REQUIRE_SETUP_CODE) {
-    var code = String(r.setupCode || '').trim();
-    var expected = readSetupCode_();
-
-    if (
-      !code ||
-      !expected ||
-      !safeEqual_(code.toUpperCase(), expected.toUpperCase())
-    ) {
-      addFail_();
-      throw fail_(
-        '設定碼錯誤，請到試算表「' + SETUP_SHEET + '」分頁查看',
-        'BAD_CODE'
-      );
-    }
-  }
-
-  var pw = String(r.newPassword || '');
-
-  validateNewPassword_(pw, String(r.confirm || ''));
-  saveNewPassword_(pw);
-  clearSetupCode_();
-
-  // 換了新的 salt，舊 session 會一併失效
-  return { ok: true, session: newSession_() };
-}
-
-/**
- * 忘記密碼時，在 Apps Script 編輯器手動執行。
- * 會清除自訂密碼並回到預設密碼，設定碼也會在下次登入時重新產生。
- */
-function resetPassword_() {
-  var props = PropertiesService.getScriptProperties();
-
-  props.deleteProperty('ADMIN_PW_HASH');
-  props.deleteProperty('ADMIN_PW_SALT');
-  props.deleteProperty('ADMIN_PASSWORD');
-
-  clearSetupCode_();
-  resetLock_();
-}
-
-
-/**
- * 在 Apps Script 編輯器手動執行（和 resetPassword_ 相同，只是名稱沒有底線，
- * 才會出現在編輯器上方的函式下拉選單）。
- * 執行後後台登入密碼回到初始密碼 12345，客戶登入後必須先修改。
- */
-function resetAdminPassword() {
-  resetPassword_();
-  ensureSetupCode_();
-
-  console.log(
-    '已重置：後台登入密碼回到初始密碼 12345。' +
-    '新的設定碼已寫入試算表「' + SETUP_SHEET + '」分頁 B1：' + readSetupCode_()
-  );
-}
-
-/** 登入被鎖住（嘗試次數過多）時，在編輯器手動執行即可解除 */
-function resetAdminLock() {
-  resetLock_();
-  CacheService.getScriptCache().remove('fails');
-  console.log('已解除登入鎖定');
-}
-
-/**
- * 登入有問題時，在編輯器手動執行，到「執行記錄」看目前狀態。
- * 不會顯示任何密碼內容。
- */
-function diagnoseAdmin() {
-  var p = PropertiesService.getScriptProperties();
-  var t = p.getProperty('TEST_PASSWORD');
-  var fails = Number(CacheService.getScriptCache().get('fails') || 0);
-  var lines = [];
-
-  lines.push('程式版本：' + ADMIN_CODE_VERSION);
-
-  if (!t) {
-    lines.push('TEST_PASSWORD：未設定（請確認是加在「後台」這個專案，不是前台專案；名稱要完全一樣）');
-  } else {
-    var note = '';
-
-    if (t !== t.trim()) note += '；前後有空白或換行（系統會自動忽略）';
-    if (/^["'“”‘’]|["'“”‘’]$/.test(t.trim())) note += '；前後似乎有引號，請確認引號不是密碼的一部分';
-
-    lines.push('TEST_PASSWORD：已設定，長度 ' + t.trim().length + note);
-  }
-
-  lines.push('客戶後台密碼：' + (usingDefault_()
-    ? '初始密碼 12345（客戶登入後必須先修改）'
-    : '已自訂（不是 12345）'));
-
-  lines.push('登入錯誤次數：' + fails + ' / ' + MAX_FAILS +
-    (fails >= MAX_FAILS ? '（已鎖定，請執行 resetAdminLock()）' : ''));
 
   try {
-    lines.push('設定碼：' + (readSetupCode_()
-      ? '已產生，在試算表「' + SETUP_SHEET + '」分頁 B1'
-      : '目前是空的（用 12345 登入時會自動產生，或執行 resetAdminPassword() 立刻產生）'));
-    lines.push('綁定的試算表：' + getSpreadsheet_().getName());
-  } catch (e) {
-    lines.push('試算表讀取失敗：' + e.message);
+    return await res.json();
+  } catch(e) {
+    throw new Error("後端回應不是正確格式（HTTP "+res.status+"）：請確認 GAS_URL 是最新的部署網址，且部署權限是「所有人」");
+  }
+}
+
+// 帶 session 的請求；過期或被要求先改密碼時回到登入頁
+async function api(action,data={}) {
+  const j = await post(action,{session,...data});
+  if (!j.ok) {
+    if (j.code === "SESSION_EXPIRED" || j.code === "MUST_CHANGE") {
+      dropSession();
+      showLogin();
+    }
+    throw new Error(j.error || "發生錯誤");
+  }
+  return j;
+}
+
+function setSession(t) {
+  session = t;
+  try { sessionStorage.setItem("session",t); } catch(e) {}
+}
+
+function dropSession() {
+  session = "";
+  try { sessionStorage.removeItem("session"); } catch(e) {}
+}
+
+function showLogin() {
+  $("app").hidden = true;
+  $("pwscreen").hidden = true;
+  $("login").hidden = false;
+  $("pw").value = "";
+  resetEyes();
+}
+
+function resetEyes() {
+  document.querySelectorAll(".pwf").forEach(w=>{
+    w.querySelector("input").type = "password";
+    const b = w.querySelector(".eye");
+    b.setAttribute("aria-pressed","false");
+    b.setAttribute("aria-label","顯示密碼");
+  });
+}
+
+const sig = j => JSON.stringify([j.hours,j.services,j.bookings,j.members]);
+let lastSig = "", lastIds = null, polling = false;
+
+/* 兩種身分：客戶 / 萬用密碼（開發者）。只有萬用身分看得到「系統設定」 */
+function applyRole() {
+  $("testbar").hidden = !S.testMode;
+  $("tabSettings").hidden = !S.testMode;
+  if (!S.testMode && tab==="settings") setTab("bookings");
+}
+
+function stamp() {
+  $("synced").textContent = "即時同步中・最後更新 " +
+    new Date().toLocaleTimeString("zh-TW",{hour12:false,timeZone:"Asia/Taipei"});
+}
+
+async function load() {
+  S = await api("getAll");
+  svc = S.services.map(s=>({...s}));
+  lastSig = sig(S);
+  lastIds = new Set(S.bookings.map(b=>String(b["預約編號"])));
+  S.depositNotice = S.depositNotice || "訂金匯款後恕不退款，可折抵課程或產品。";
+  //$("depNotice").textContent = S.depositNotice;
+  renderAll();
+  stamp();
+  applyRole();
+}
+
+/* 即時同步：每 30 秒（頁面開著時）＋切回頁面時重新讀取；
+   正在編輯的區塊先不重畫，避免打到一半的內容消失 */
+const POLL_MS = 30000;
+const typingIn = id => $(id).contains(document.activeElement);
+
+async function refresh() {
+  if (polling || !session || $("app").hidden || $("save").disabled) return;
+  polling = true;
+
+  try {
+    const j = await api("getAll");
+    const s = sig(j);
+    stamp();
+
+    if (s === lastSig) { polling = false; return; }
+
+    // 有新的預約就提醒
+    if (lastIds) {
+      const fresh = j.bookings.filter(b=>!lastIds.has(String(b["預約編號"]))&&b["狀態"]!=="已取消");
+      if (fresh.length) toast(`有新的預約：${fresh[0]["姓名"]} ${md(fresh[0]["日期"])} ${fresh[0]["時間"]}`);
+    }
+    lastIds = new Set(j.bookings.map(b=>String(b["預約編號"])));
+
+    const prevServices = S.services;
+    S = j;
+    applyRole();
+
+    // 服務項目：有未儲存的修改就保留你的版本
+    if (svcNorm(svc)===svcNorm(prevServices)) svc = j.services.map(x=>({...x}));
+
+    // 營業時間：未儲存的修改重新套回去
+    dirty.forEach((v,ds)=>{
+      const ex = S.hours.find(h=>h.date===ds);
+      if (ex) ex.slots = v.slots;
+      else S.hours.push({date:ds,slots:v.slots,note:""});
+    });
+
+    let skipped = false;
+    if (typingIn("bview") || !$("dlg").hidden) skipped = true; else renderBookings();
+    renderHours();
+
+    if (typingIn("slist")) skipped = true; else renderServices();
+    if (typingIn("p-members")) skipped = true; else renderMembers();
+
+    updBar();
+    if (!skipped) lastSig = s;
+  } catch(e) {
+    // 背景同步失敗不打擾，下一輪再試
   }
 
-  console.log(lines.join('\n'));
+  polling = false;
 }
 
+setInterval(()=>{ if (!document.hidden) refresh(); }, POLL_MS);
+document.addEventListener("visibilitychange", ()=>{ if (!document.hidden) refresh(); });
+window.addEventListener("focus", refresh);
 
-/* --- session --- */
+/* ---------- 登入 / 修改密碼 ---------- */
 
-// session 綁定目前的密碼版本，換密碼 / 重設後舊 session 自動失效
-function credStamp_() {
-  var props = PropertiesService.getScriptProperties();
-
-  return props.getProperty('ADMIN_PW_SALT') ||
-    (props.getProperty('ADMIN_PASSWORD') ? 'legacy' : 'default');
+async function enterApp() {
+  await load();
+  $("login").hidden = true;
+  $("pwscreen").hidden = true;
+  $("app").hidden = false;
+  setTab("bookings");
 }
 
-function newSession_() {
-  var token =
-    Utilities.getUuid().replace(/-/g, '') +
-    Utilities.getUuid().replace(/-/g, '');
+async function login() {
+  const typed = $("pw").value;
+  if (!typed) return;
 
-  CacheService.getScriptCache()
-    .put('sess:' + token, credStamp_(), SESSION_SECONDS);
-
-  return token;
-}
-
-function authenticate_(req) {
-  if (req.session) {
-    var stamp = CacheService.getScriptCache()
-      .get('sess:' + String(req.session));
-
-    if (stamp && stamp.indexOf('test:') === 0) {
-      // 測試 session：測試密碼被改掉或清除就失效；不受「先修改預設密碼」限制
-      if (stamp !== testStamp_()) {
-        throw fail_('登入已過期，請重新登入', 'SESSION_EXPIRED');
-      }
-
+  $("go").disabled = true;
+  $("lerr").textContent = "";
+  try {
+    const r = await post("login",{pw:typed});
+    if (!r.ok) {
+      showLoginErr(r);
+      $("go").disabled = false;
       return;
     }
 
-    if (!stamp || stamp !== credStamp_()) {
-      throw fail_('登入已過期，請重新登入', 'SESSION_EXPIRED');
-    }
-  } else if (req.pw) {
-    // 舊版：每次請求帶 pw
-    checkNotLocked_();
+    setSession(r.session);
+    $("pw").value = "";
 
-    if (!verifyPassword_(req.pw)) {
-      addFail_();
-      throw fail_('密碼錯誤', 'BAD_PASSWORD');
+    if (r.mustChange) {
+      // 還在用預設密碼：必須先修改才能使用後台
+      openPwScreen({forced:true,oldPw:typed,needCode:r.requireSetupCode});
+    } else {
+      await enterApp();
     }
-  } else {
-    throw fail_('請先登入', 'SESSION_EXPIRED');
+  } catch(e) {
+    showLoginErr({error:e.message});
   }
-
-  // 還在用預設密碼：只能修改密碼
-  if (
-    usingDefault_() &&
-    ALLOWED_WHEN_DEFAULT.indexOf(req.action) < 0
-  ) {
-    throw fail_('請先修改預設密碼', 'MUST_CHANGE');
-  }
+  $("go").disabled = false;
 }
 
+/* 登入失敗時直接把原因顯示在畫面上（含後端程式版本與連線網址結尾），方便判斷是密碼、鎖定還是網址／部署問題 */
+function showLoginErr(r) {
+  const parts = [r.error || "登入失敗"];
+  if (r.code) parts.push("代碼 " + r.code);
 
-/* ---------- API 路由 ---------- */
+  let t = parts.join("・");
 
-function route_(r) {
-  switch (r.action) {
-    case 'whoami':
-      return { ok: true, mustChange: usingDefault_(), testMode: isTestSession_(r) };
-
-    case 'logout':
-      if (r.session) {
-        CacheService.getScriptCache().remove('sess:' + String(r.session));
-      }
-      return { ok: true };
-
-    case 'changePassword':
-      return withLock_(function () {
-        return changePassword_(r);
-      });
-
-    case 'getAll': {
-      var all = getAll_(r.fromDate);
-
-      all.testMode = isTestSession_(r);
-
-      return all;
-    }
-
-    case 'resetStaffPassword':
-      requireMaster_(r);
-      return withLock_(function () {
-        resetPassword_();
-        return { ok: true };
-      });
-
-    case 'saveHours':
-      return withLock_(function () {
-        return saveHours_(r.rows || []);
-      });
-
-    case 'saveServices':
-      return withLock_(function () {
-        return saveServices_(r.list || []);
-      });
-
-    case 'setStatus':
-      return withLock_(function () {
-        return setStatus_(r.id, r.status, r.depositAction, r.notify === true);
-      });
-
-    case 'getOpenSlots':
-      return getOpenSlots_(r.id);
-
-    case 'reschedule':
-      return withLock_(function () {
-        return reschedule_(r.id, r.date, r.time);
-      });
-
-    case 'notifyReschedule':
-      return notifyRescheduleById_(r);
-
-    case 'setPayment':
-      return withLock_(function () {
-        return setPayment_(r.id, r.method, r.last5);
-      });
-
-    case 'saveReserve':
-      return withLock_(function () {
-        return saveReserve_(r);
-      });
-
-    case 'saveMember':
-      return withLock_(function () {
-        return saveMember_(r);
-      });
-
-    case 'setMemberReserve':
-      return withLock_(function () {
-        return setMemberReserve_(r);
-      });
-
-    case 'addMember':
-      return withLock_(function () {
-        return addMember_(r);
-      });
-
-    case 'getProps':
-      requireMaster_(r);
-      return getProps_();
-
-    case 'setProp':
-      return withLock_(function () {
-        return setProp_(r);
-      });
-
-    case 'clearProp':
-      return withLock_(function () {
-        return clearProp_(r);
-      });
-
-    default:
-      throw new Error('未知的操作');
+  if ("ok" in r) {
+    t += "\n後端版本：" + (r.v || "沒有版本資訊（這個網址連到的是舊版程式，新版還沒部署到這裡）");
   }
+
+  t += "\n連線網址結尾：…" + GAS_URL.slice(-16);
+  $("lerr").textContent = t;
 }
 
+let PW = {forced:false,oldPw:"",needCode:false};
 
-function withLock_(fn) {
-  var lock = LockService.getScriptLock();
+function openPwScreen(o) {
+  PW = {forced:!!o.forced,oldPw:o.oldPw || "",needCode:!!o.needCode};
 
-  lock.waitLock(10000);
+  $("login").hidden = true;
+  $("app").hidden = true;
+  $("pwscreen").hidden = false;
+
+  $("pwtitle").textContent = PW.forced ? "請先修改密碼" : "修改密碼";
+  $("pwhint").textContent = PW.forced
+    ? "你正在使用預設密碼，請設定一組新的後台密碼。"
+    : "";
+  $("pw-old-wrap").hidden = PW.forced;
+  $("pw-code-wrap").hidden = !PW.needCode;
+  $("pw-cancel").hidden = PW.forced;
+
+  ["pw-old","pw-code","pw-new","pw-new2"].forEach(id => $(id).value = "");
+  resetEyes();
+}
+
+$("chg").onclick = () => openPwScreen({});
+
+$("pw-cancel").onclick = () => {
+  $("pwscreen").hidden = true;
+  $("app").hidden = false;
+};
+
+$("pw-save").onclick = async () => {
+  const b = $("pw-save");
+  b.disabled = true;
 
   try {
-    return fn();
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-
-/* ---------- 共用工具 ---------- */
-
-function getSpreadsheet_() {
-  var ss = SpreadsheetApp.getActive();
-
-  if (!ss) {
-    throw new Error(
-      '此專案未綁定試算表，請從試算表的「擴充功能 → Apps Script」建立'
-    );
-  }
-
-  return ss;
-}
-
-/**
- * 避免文字被試算表當成公式執行（公式注入）。
- */
-function safeText_(v) {
-  var s = String(v === null || v === undefined ? '' : v);
-
-  if (/^[=+\-@\t\r]/.test(s)) {
-    return "'" + s;
-  }
-
-  return s;
-}
-
-function pad_(n) {
-  return ('0' + n).slice(-2);
-}
-
-function normDate_(s) {
-  var m = String(s).match(
-    /(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/
-  );
-
-  return m
-    ? m[1] + '-' + pad_(m[2]) + '-' + pad_(m[3])
-    : '';
-}
-
-function normSlots_(s) {
-  var out = [];
-  var re = /(\d{1,2}):(\d{2})/g;
-  var m;
-
-  while ((m = re.exec(String(s))) !== null) {
-    out.push(pad_(m[1]) + ':' + m[2]);
-  }
-
-  return out;
-}
-
-
-/* ---------- 試算表讀取 ---------- */
-
-function readTable_(key) {
-  var sh = getSpreadsheet_().getSheetByName(SHEETS[key]);
-
-  if (!sh) {
-    throw new Error('找不到分頁：' + SHEETS[key]);
-  }
-
-  var fixed = FIXED[key] || [];
-  var lr = sh.getLastRow();
-  var lc = Math.max(sh.getLastColumn(), fixed.length, 1);
-
-  var vals = lr
-    ? sh.getRange(1, 1, lr, lc).getDisplayValues()
-    : [[]];
-
-  // 固定欄位用規定的名稱；之後的欄位（後台自己加的）用第一列標題
-  var headers = [];
-
-  for (var h = 0; h < lc; h++) {
-    headers.push(h < fixed.length ? fixed[h] : String((vals[0] || [])[h] || '').trim());
-  }
-
-  var rows = [];
-
-  for (var i = 1; i < vals.length; i++) {
-    if (vals[i].join('') === '') continue;
-
-    var o = { _row: i + 1 };
-
-    for (var j = 0; j < headers.length; j++) {
-      if (headers[j]) {
-        o[headers[j]] = vals[i][j];
-      }
-    }
-
-    rows.push(o);
-  }
-
-  return {
-    sh: sh,
-    headers: headers,
-    rows: rows
-  };
-}
-
-function col_(headers, name) {
-  var i = headers.indexOf(name);
-
-  if (i < 0) {
-    throw new Error('找不到欄位：' + name);
-  }
-
-  return i + 1;
-}
-
-
-/* ---------- 讀取全部資料 ---------- */
-
-/**
- * @param {string=} fromDate 選填，格式 YYYY-MM-DD。
- *   有帶才只回傳該日期（含）之後的預約；沒帶則回傳全部。
- */
-function getAll_(fromDate) {
-  var from = fromDate ? normDate_(fromDate) : '';
-
-  var hours = readTable_('hours').rows.map(function (r) {
-    return {
-      date: normDate_(r['日期']),
-      slots: normSlots_(r['預約時段']).join(','),
-      note: r['備註'] || ''
-    };
-  }).filter(function (h) {
-    return h.date;
-  });
-
-  var bookings = readTable_('bookings').rows.map(function (r) {
-    r['日期'] = normDate_(r['日期']);
-    r['時間'] = normSlots_(r['時間'])[0] || r['時間'];
-    r._deposit = bookingDeposit_(r);
-    r._usedReserve = usedReserve_(r);
-    return r;
-  });
-
-  if (from) {
-    bookings = bookings.filter(function (b) {
-      return b['日期'] >= from;
+    const r = await api("changePassword",{
+      oldPassword: PW.forced ? PW.oldPw : $("pw-old").value,
+      setupCode: PW.needCode ? $("pw-code").value : "",
+      newPassword: $("pw-new").value,
+      confirm: $("pw-new2").value
     });
+
+    setSession(r.session); // 換了密碼，舊 session 失效，改用新的
+    PW.oldPw = "";
+    toast("密碼已更新");
+
+    if (PW.forced) {
+      await enterApp();
+    } else {
+      $("pwscreen").hidden = true;
+      $("app").hidden = false;
+    }
+  } catch(e) {
+    toast(e.message);
   }
 
-  return {
-    ok: true,
-    depositAmount: DEPOSIT_AMOUNT,
-    depositNotice: DEPOSIT_NOTICE,
-    payMethods: PAY_METHODS,
-    priceOnsite: PRICE_ONSITE,
-    hours: hours,
-    services: readTable_('services').rows,
-    bookings: bookings,
-    members: readTable_('members').rows
-  };
+  b.disabled = false;
+};
+
+$("go").onclick = login;
+
+// 顯示／隱藏密碼
+document.addEventListener("click", e => {
+  const b = e.target.closest(".pwf .eye");
+  if (!b) return;
+  const inp = b.parentElement.querySelector("input");
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  b.setAttribute("aria-pressed", String(show));
+  b.setAttribute("aria-label", show ? "隱藏密碼" : "顯示密碼");
+  inp.focus();
+});
+$("pw").onkeydown = e => {
+  if (e.key === "Enter") login();
+};
+
+$("out").onclick = async () => {
+  try { await post("logout",{session}); } catch(e) {}
+  dropSession();
+  location.reload();
+};
+
+// 重新整理頁面時，若 session 還有效就直接進後台
+if (session) enterApp().catch(()=>{});
+
+function setTab(t) {
+  tab = t;
+  document.querySelectorAll("#tabs .pill").forEach(x=>{
+    x.classList.toggle("on",x.dataset.t===t);
+  });
+  ["bookings","hours","services","members","settings"].forEach(k=>{
+    $("p-"+k).hidden = k!==t;
+  });
+  $("title").textContent = TITLES[t][0];
+  $("subt").textContent = TITLES[t][1];
+  updBar();
+  if (t==="settings") loadProps();
 }
 
+$("tabs").onclick = e => {
+  const b = e.target.closest("button[data-t]");
+  if (b) setTab(b.dataset.t);
+};
 
-/* ---------- 營業時間 ---------- */
+/* 預約：日／週／月 */
+const V = {mode:"day",cur:today(),sel:today()};
 
-function saveHours_(rows) {
-  var t = readTable_('hours');
-  var sh = t.sh;
+function bkByDate() {
+  const f = $("bf").value, m = {};
+  S.bookings.forEach(b=>{
+    if (f!=="all" && b["狀態"]!==f) return;
+    (m[b["日期"]]=m[b["日期"]]||[]).push(b);
+  });
+  for (const k in m) {
+    m[k].sort((a,b)=>a["時間"].localeCompare(b["時間"]));
+  }
+  return m;
+}
 
-  var cDate = col_(t.headers, '日期');
-  var cSlot = col_(t.headers, '預約時段');
-  var cNote = col_(t.headers, '備註');
+const pkey = p => String(p||"").replace(/\D/g,"").replace(/^(886)(?=9\d{8}$)/,"").replace(/^0+/,"");
+const memberOf = p => S.members.find(m=>pkey(m["電話"])===pkey(p));
+const PAYS = ["刷卡","現金","轉帳"];
 
-  var index = {};
+/* 「通知客人」勾選框：勾了才發 LINE（Push API 會計入每月免費額度） */
+function notifyBox(bk, label="LINE 通知客人") {
+  return String(bk["LINE UID"]||"").trim()
+    ? `<label class="lbl" style="margin-top:12px"><input type="checkbox" id="ntf"> ${label}</label>`
+    : '<p class="mute" style="margin:12px 0 0">這筆預約沒有 LINE 帳號，無法通知。</p>';
+}
+const notifyChecked = () => { const c=$("dlgB").querySelector("#ntf"); return !!(c&&c.checked); };
 
-  t.rows.forEach(function (r) {
-    index[normDate_(r['日期'])] = r._row;
+/* 對話框：取消或改期、取消預約（訂金處理）、課程完成（是否預留訂金） */
+let dlgDone = null;
+
+function openDlg({title, body, ok, no="返回"}) {
+  $("dlgT").textContent = title;
+  $("dlgB").innerHTML = body;
+  $("dlgOk").textContent = ok;
+  $("dlgNo").textContent = no;
+  $("dlgOk").disabled = false;
+  $("dlg").hidden = false;
+  return new Promise(res => { dlgDone = res; });
+}
+
+function closeDlg(v) {
+  $("dlg").hidden = true;
+  const f = dlgDone; dlgDone = null;
+  if (f) f(v);
+}
+
+$("dlgOk").onclick = () => closeDlg(true);
+$("dlgNo").onclick = () => closeDlg(false);
+$("dlg").onclick = e => { if (e.target === $("dlg")) closeDlg(false); };
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("dlg").hidden) closeDlg(false); });
+
+// 訂金說明文字
+function depText(b) {
+  const d = +b._deposit || 0;
+  if (!d) return '<span class="unsaved">尚未收到訂金</span>';
+  if (+b._usedReserve) return `訂金 <b>$${d}</b>（使用預留訂金）`;
+  return `訂金 <b>$${d}</b>${b["訂金後五碼"]?`（後五碼 ${esc(b["訂金後五碼"])}）`:""}`;
+}
+
+function rsvBlock(b, id) {
+  const done = String(b["完成後預留"] ?? "").trim();
+  const mem = memberOf(b["電話"]);
+  const now = done==="" ? '<span class="unsaved">還沒選擇</span>'
+    : money(done)>0 ? `已預留 $${money(done)}` : "不預留";
+  const val = done==="" ? S.depositAmount : money(done);
+
+  return `<div class="rsv">
+    <div class="row sp"><span class="mute">完成後預留訂金：${now}</span>${mem?`<span class="mute">會員目前 $${money(mem["預留訂金"])}</span>`:""}</div>
+    <div class="row">
+      <label class="money"><span>$</span><input type="number" inputmode="numeric" min="0" step="1" data-rsvin="${id}" value="${esc(val)}"></label>
+      <button class="b sm" data-act="rsv" data-id="${id}">儲存</button>
+      <button class="b g sm" data-act="rsv0" data-id="${id}" ${done==="0"?"disabled":""}>不預留</button>
+      ${String(b["LINE UID"]||"").trim()?'<label class="lbl"><input type="checkbox" data-rsvntf> 通知客人</label>':""}
+    </div>
+  </div>`;
+}
+
+// 只有「待確認」「已預約」可以更改時間（和後端 OCCUPIED_STATUSES 一致）
+const canMove = b => ["待確認","已預約"].includes(b["狀態"]);
+
+function bkCard(b) {
+  const st=b["狀態"], id=esc(b["預約編號"]);
+  const act=String(b["訂金處理"]||"").trim();
+  const pay=`<select data-pay="${id}" ${st==="已取消"?"disabled":""}>
+        <option value="">未收款</option>
+        ${PAYS.map(p=>`<option ${b["付款方式"]===p?"selected":""}>${p}</option>`).join("")}
+      </select>`;
+  const isT=b["付款方式"]==="轉帳";
+  const last5=String(b["轉帳後五碼"]||"");
+  const t5=`<div class="row" data-t5="${id}" style="margin-top:8px" ${isT?"":"hidden"}>
+      <span class="mute">轉帳後五碼</span>
+      <input type="text" inputmode="numeric" maxlength="5" pattern="\\d{5}" data-t5in="${id}" value="${esc(last5)}" placeholder="00000" style="width:96px;padding:8px 10px" ${st==="已取消"?"disabled":""}>
+      <button class="b sm" data-act="t5" data-id="${id}" ${st==="已取消"?"disabled":""}>儲存</button>
+      ${isT&&last5?`<span class="mute">已記錄 ${esc(last5)}</span>`:'<span class="unsaved">還沒儲存</span>'}
+    </div>`;
+
+  return `<div class="bk ${st==="已取消"?"x":""}">
+    <div class="row sp">
+      <b>${esc(b["時間"])}　${esc(b["服務"])}</b>
+      <span class="tag t-${esc(st)}">${esc(st)}</span>
+    </div>
+    <div>${esc(b["姓名"])}・<a href="tel:${esc(fixPhone(b["電話"]))}">${esc(fixPhone(b["電話"]))}</a></div>
+    <div class="mute">${esc(priceText(b["價格"]))}${b["備註"]?"　備註："+esc(b["備註"]):""}</div>
+    <div class="dep">${depText(b)}${st==="已取消"&&act?`・取消時：${esc(act)}`:""}</div>
+    ${b["系統備註"]?`<div class="sysnote" style="white-space:pre-line">${esc(b["系統備註"])}</div>`:""}
+    <div class="row" style="margin-top:10px">
+      <button class="b sm" data-act="ok" data-id="${id}" ${st==="已預約"?"disabled":""}>${st==="已取消"?"恢復預約":"確認"}</button>
+      <button class="b sm" data-act="done" data-id="${id}" ${st==="已完成"||st==="已取消"?"disabled":""}>完成</button>
+      <button class="b sm d" data-act="no" data-id="${id}" ${st==="已取消"?"disabled":""}>${canMove(b)?"取消／改期":"取消"}</button>
+      ${pay}
+    </div>
+    ${t5}
+    ${st==="已完成"?rsvBlock(b,id):""}
+  </div>`;
+}
+
+const bkList = a => a&&a.length
+  ? a.map(bkCard).join("")
+  : '<p class="mute none">這天沒有預約。</p>';
+
+function renderBookings() {
+  const m=bkByDate(), t=today();
+  let html="",label="";
+
+  if (V.mode==="day") {
+    label=md(V.cur);
+    html=bkList(m[V.cur]);
+  } else if (V.mode==="week") {
+    const s=add(V.cur,-wd(V.cur));
+    label=`${short(s)} – ${short(add(s,6))}`;
+    for (let i=0;i<7;i++) {
+      const ds=add(s,i),a=m[ds];
+      html+=`<div class="dh ${ds===t?"now":""}" style="${i?"":"margin-top:0"}">${md(ds)}<span class="mute">${a?a.length+" 筆":""}</span></div>`
+        +(a?a.map(bkCard).join(""):'<div class="mute none">—</div>');
+    }
+  } else {
+    const ms=mStart(V.cur);
+    label=mLabel(ms);
+    let g=WN.split("").map(c=>`<div class="wh">${c}</div>`).join("")
+      +"<div></div>".repeat(wd(ms));
+
+    for (let d=1;d<=mDays(ms);d++) {
+      const ds=dayOf(ms,d);
+      const a=(m[ds]||[]).filter(x=>x["狀態"]!=="已取消");
+      const p=a.some(x=>x["狀態"]==="待確認");
+      g+=`<button class="c ${ds===t?"today":""} ${ds===V.sel?"sel":""}" data-day="${ds}"><b>${d}</b><i class="${a.length?"n":""} ${p?"p":""}">${a.length||""}</i></button>`;
+    }
+
+    html=`<div class="grid">${g}</div><div class="dh">${md(V.sel)}</div>${bkList(m[V.sel])}`;
+  }
+
+  $("blabel").textContent=label;
+  $("bview").innerHTML=html;
+}
+
+function shift(n) {
+  if (V.mode==="day") V.cur=add(V.cur,n);
+  else if (V.mode==="week") V.cur=add(V.cur,7*n);
+  else {
+    V.cur=addMonth(V.cur,n);
+    V.sel=V.cur.slice(0,7)===today().slice(0,7)?today():V.cur;
+  }
+  renderBookings();
+}
+
+$("bp").onclick=()=>shift(-1);
+$("bn").onclick=()=>shift(1);
+$("bt").onclick=()=>{
+  V.cur=V.sel=today();
+  renderBookings();
+};
+$("bf").onchange=renderBookings;
+
+$("modes").onclick=e=>{
+  const b=e.target.closest("button[data-m]");
+  if (!b) return;
+  if (b.dataset.m==="month") V.sel=V.cur;
+  else if (V.mode==="month") V.cur=V.sel;
+  V.mode=b.dataset.m;
+  document.querySelectorAll("#modes .pill").forEach(x=>{
+    x.classList.toggle("on",x===b);
+  });
+  renderBookings();
+};
+
+$("bview").onclick=async e=>{
+  const c=e.target.closest("button[data-day]");
+  if (c) {
+    V.sel=c.dataset.day;
+    return renderBookings();
+  }
+
+  const b=e.target.closest("button[data-act]");
+  if (!b) return;
+
+  const act=b.dataset.act, id=b.dataset.id;
+  const bk=S.bookings.find(x=>String(x["預約編號"])===id);
+  if (!bk) return;
+
+  if (act==="t5") {
+    const v=b.parentElement.querySelector("input[data-t5in]").value.replace(/\s/g,"");
+    if (!/^\d{5}$/.test(v)) return toast("請輸入轉帳帳號後五碼（5 位數字）");
+    return savePay(bk,"轉帳",v,b);
+  }
+
+  if (act==="rsv"||act==="rsv0") {
+    const inp=b.closest(".rsv").querySelector("input[data-rsvin]");
+    const amount=act==="rsv0"?"0":inp.value.trim();
+    const ntf=b.closest(".rsv").querySelector("input[data-rsvntf]");
+    return saveReserve(bk,amount,b,!!(ntf&&ntf.checked));
+  }
+
+  const status={ok:"已預約",done:"已完成",no:"已取消"}[act];
+  const who=`${bk["姓名"]} ${md(bk["日期"])} ${bk["時間"]}`;
+  const data={id,status};
+
+  if (act==="no" && canMove(bk)) {
+    const next=await askCancelOrMove(bk,who);
+    if (!next) return;
+    if (next==="move") return reschedule(bk,who);
+  }
+
+  if (act==="no") {
+    const dep=+bk._deposit||0;
+    if (dep) {
+      const okd=await openDlg({
+        title:"取消預約",
+        body:`<p class="mute" style="margin:0 0 6px">${esc(who)}　${esc(bk["服務"])}</p>
+          <p style="margin:0">這筆預約${+bk._usedReserve?`<b>有使用預留訂金 $${dep}</b>`:`有收訂金 <b>$${dep}</b>${bk["訂金後五碼"]?`（後五碼 ${esc(bk["訂金後五碼"])}）`:""}`}，訂金要怎麼處理？</p>
+          <p class="unsaved" style="margin:8px 0 0">${esc(S.depositNotice)}</p>
+          <label class="opt"><input type="radio" name="dact" value="轉預留訂金" checked><span>轉為預留訂金<small>加回會員的預留訂金，下次預約折抵課程</small></span></label>
+          <label class="opt"><input type="radio" name="dact" value="折抵產品"><span>折抵產品<small>客人用這筆訂金購買產品，系統只做紀錄</small></span></label>
+          <label class="opt"><input type="radio" name="dact" value="不退還"><span>不退還<small>例如當天臨時取消、未到</small></span></label>
+          <p class="mute" style="margin:10px 0 0">取消後這個時段會開放給其他人預約。</p>
+          ${notifyBox(bk,"LINE 通知客人預約已取消")}`,
+        ok:"確定取消",
+        no:"不取消"
+      });
+      if (!okd) return;
+      data.depositAction=$("dlgB").querySelector('input[name="dact"]:checked').value;
+    } else {
+      const okd=await openDlg({
+        title:"取消預約",
+        body:`<p style="margin:0">確定取消 ${esc(who)} 的預約？</p>
+          <p class="mute" style="margin:6px 0 0">這筆沒有訂金紀錄。取消後這個時段會開放給其他人預約。</p>
+          ${notifyBox(bk,"LINE 通知客人預約已取消")}`,
+        ok:"確定取消",
+        no:"不取消"
+      });
+      if (!okd) return;
+    }
+    data.notify=notifyChecked();
+  }
+
+  if (act==="ok") {
+    const restore=bk["狀態"]==="已取消";
+    const pa=String(bk["訂金處理"]||"");
+    const okd=await openDlg({
+      title:restore?"恢復預約":"確認預約",
+      body:`<p style="margin:0">${restore?"恢復":"確認"} ${esc(who)}　${esc(bk["服務"])}？</p>
+        ${restore?`<p class="mute" style="margin:6px 0 0">${pa==="轉預留訂金"?`當初轉入的預留訂金 $${bk._deposit} 會從會員扣回。`:pa?`當初訂金選擇「${esc(pa)}」，請自行確認款項。`:""}請先確認這個時段沒有被別人預約。</p>`
+          :`<div class="dep" style="margin-top:6px">${depText(bk)}</div>`}
+        ${notifyBox(bk,"LINE 通知客人「預約已確認」")}`,
+      ok:restore?"恢復預約":"確認預約",
+      no:"返回"
+    });
+    if (!okd) return;
+    data.notify=notifyChecked();
+  }
+
+  if (act==="done") {
+    const okd=await openDlg({
+      title:"服務完成",
+      body:`<p style="margin:0">標記 ${esc(who)}　${esc(bk["服務"])} 已完成？</p>
+        <p class="mute" style="margin:6px 0 0">接著可以選擇是否預留訂金。</p>
+        ${notifyBox(bk,"LINE 通知客人「本次服務已完成」")}`,
+      ok:"標記完成",
+      no:"返回"
+    });
+    if (!okd) return;
+    data.notify=notifyChecked();
+  }
+
+  b.disabled=true;
+  try {
+    const r=await api("setStatus",data);
+    await load();
+
+    let msg={ok:"已確認",done:"已完成",no:"已取消"}[act];
+    if (act==="ok"&&bk["狀態"]==="已取消") msg="已恢復預約";
+    if (r.reserve!==undefined) msg+=`・會員預留訂金 $${r.reserve}`;
+    if (r.notified===false) msg+=`（LINE 通知未送出：${r.notifyError}）`;
+    toast(msg);
+
+    if (act==="done") askReserve(id);
+  } catch(err) {
+    toast(err.message);
+    b.disabled=false;
+  }
+};
+
+/* 取消或改期：先選要做哪一個 */
+async function askCancelOrMove(bk, who) {
+  const ok=await openDlg({
+    title:"取消或更改時間",
+    body:`<p class="mute" style="margin:0 0 6px">${esc(who)}　${esc(bk["服務"])}</p>
+      <label class="opt"><input type="radio" name="cm" value="move" checked><span>更改時間（延期）<small>從開放預約的時段挑新的時間，訂金沿用</small></span></label>
+      <label class="opt"><input type="radio" name="cm" value="cancel"><span>取消預約<small>${+bk._deposit?"下一步選擇訂金怎麼處理":"這個時段會開放給其他人預約"}</small></span></label>`,
+    ok:"下一步",
+    no:"返回"
+  });
+  return ok ? $("dlgB").querySelector('input[name="cm"]:checked').value : "";
+}
+
+/* 更改時間：列出可預約時段 → 選一個 → 寫入 → 再選擇要不要通知客人 */
+async function reschedule(bk, who) {
+  const id=String(bk["預約編號"]);
+  let pick=null;
+
+  const closed=openDlg({
+    title:"選擇新的時間",
+    body:`<p class="mute" style="margin:0">原時間：${esc(who)}　${esc(bk["服務"])}</p>
+      <div class="slots" id="rsSlots"><p class="mute none">讀取可預約時段…</p></div>
+      <p style="margin:10px 0 0" id="rsPick" class="mute">還沒選擇時段</p>`,
+    ok:"確定更改",
+    no:"返回"
+  });
+  $("dlgOk").disabled=true;
+
+  const box=$("rsSlots"), label=$("rsPick");
+
+  box.onclick=e=>{
+    const c=e.target.closest("button[data-rd]");
+    if (!c) return;
+    pick={date:c.dataset.rd,time:c.dataset.rt};
+    box.querySelectorAll(".chip").forEach(x=>{
+      x.classList.toggle("on",x===c);
+      x.setAttribute("aria-pressed",String(x===c));
+    });
+    label.textContent=`改到 ${md(pick.date)} ${pick.time}`;
+    $("dlgOk").disabled=false;
+  };
+
+  api("getOpenSlots",{id}).then(r=>{
+    box.innerHTML=r.days.length
+      ? r.days.map(d=>`<div class="hl"><div class="hd">${esc(d.date.slice(0,4))}/${md(d.date)}</div>
+          <div class="chips">${d.times.map(t=>`<button type="button" class="chip" aria-pressed="false" data-rd="${esc(d.date)}" data-rt="${esc(t)}">${esc(t)}</button>`).join("")}</div></div>`).join("")
+      : '<p class="mute none">目前沒有可以改的時段，請先到「營業時間」新增並儲存。</p>';
+  }).catch(err=>{
+    box.innerHTML=`<p class="unsaved">${esc(err.message)}</p>`;
   });
 
-  var last = Math.max(sh.getLastRow(), 2);
-  var sample = sh.getRange(last, cDate);
-  var sampleIsDate = sample.getValue() instanceof Date;
+  if (!await closed || !pick) return;
 
-  var sep = sample.getDisplayValue().indexOf('/') >= 0
-    ? '/'
-    : '-';
+  let r;
+  toast("更改中…");
+  try {
+    r=await api("reschedule",{id,date:pick.date,time:pick.time});
+  } catch(err) {
+    return toast(err.message);
+  }
 
-  var n = 0;
+  const done=`已改到 ${md(r.date)} ${r.time}`;
+  toast(done);
 
-  rows.forEach(function (r) {
-    var d = normDate_(r.date);
+  // 時間已經寫入；重新讀取失敗不影響結果，下一輪同步會補上
+  try { await load(); } catch(e) {}
 
-    if (!d) return;
+  if (!String(bk["LINE UID"]||"").trim()) return toast(done+"・這筆預約沒有 LINE 帳號，請自行聯絡客人");
 
-    var slots = normSlots_(r.slots).join(',');
-    var row = index[d];
+  const send=await openDlg({
+    title:"時間已更改，要通知客人嗎？",
+    body:`<p style="margin:0">${esc(bk["姓名"])}　${esc(bk["服務"])}</p>
+      <p class="mute" style="margin:6px 0 0">原時間：${md(r.from.date)} ${esc(r.from.time)}<br>新時間：<b>${md(r.date)} ${esc(r.time)}</b></p>
+      <p class="mute" style="margin:10px 0 0">通知會用 LINE 發送，計入每月訊息額度。</p>`,
+    ok:"通知客人",
+    no:"不通知"
+  });
+  if (!send) return;
 
-    if (!row) {
-      row = sh.getLastRow() + 1;
+  try {
+    const n=await api("notifyReschedule",{id,fromDate:r.from.date,fromTime:r.from.time});
+    toast(n.notified?"已通知客人新的時間":`時間已更改，但 LINE 通知未送出：${n.notifyError}`);
+  } catch(err) {
+    toast(`時間已更改，但 LINE 通知未送出：${err.message}`);
+  }
+}
 
-      var p = d.split('-');
-      var c = sh.getRange(row, cDate);
+// 課程完成後：是否預留訂金（輸入金額、按儲存才寫入）
+async function askReserve(id) {
+  const bk=S.bookings.find(x=>String(x["預約編號"])===id);
+  if (!bk) return;
+  const mem=memberOf(bk["電話"]);
 
-      if (sampleIsDate) {
-        c.setNumberFormat(sample.getNumberFormat());
-        c.setValue(new Date(+p[0], +p[1] - 1, +p[2]));
-      } else {
-        c.setNumberFormat('@');
-        c.setValue(
-          p[0] + sep + p[1] + sep + p[2]
-        );
-      }
+  const ok=await openDlg({
+    title:"服務完成，要預留訂金嗎？",
+    body:`<p class="mute" style="margin:0 0 6px">${esc(bk["姓名"])}　${esc(bk["服務"])}${mem?`　目前預留 $${money(mem["預留訂金"])}`:""}</p>
+      <label class="opt"><input type="radio" name="rk" value="y" checked><span>預留訂金，下次預約直接使用<small>客人今天先付了下次的訂金</small></span></label>
+      <div class="row" style="margin:8px 0 0 40px"><label class="money"><span>$</span><input id="rkAmt" type="number" inputmode="numeric" min="0" step="1" value="${S.depositAmount}"></label></div>
+      <label class="opt"><input type="radio" name="rk" value="n"><span>不預留</span></label>
+      ${mem?"":'<p class="unsaved" style="margin:10px 0 0">找不到這位客人的會員資料，請先到「會員資料」新增，才能預留訂金。</p>'}
+      <p class="mute" style="margin:10px 0 0">${esc(S.depositNotice)}之後也可以在這筆預約下方修改。</p>
+      ${notifyBox(bk,"LINE 通知客人「已為你保留訂金」")}`,
+    ok:"儲存",
+    no:"稍後再說"
+  });
+  if (!ok) return;
 
-      index[d] = row;
+  const yes=$("dlgB").querySelector('input[name="rk"]:checked').value==="y";
+  await saveReserve(bk, yes?$("rkAmt").value.trim():"0", null, notifyChecked());
+}
+
+async function saveReserve(bk, amount, btn, notify=false) {
+  if (!/^\d+$/.test(amount)) return toast("預留訂金請輸入 0 以上的整數");
+  if (btn) btn.disabled=true;
+
+  try {
+    const r=await api("saveReserve",{id:bk["預約編號"],amount,notify});
+    await load();
+    let msg=r.unchanged?"金額沒有變更":(+amount>0?`已預留 $${amount}・會員預留訂金 $${r.reserve}`:`已設為不預留・會員預留訂金 $${r.reserve}`);
+    if (r.notified===false) msg+=`（LINE 通知未送出：${r.notifyError}）`;
+    toast(msg);
+  } catch(err) {
+    toast(err.message);
+    if (btn) btn.disabled=false;
+  }
+}
+
+// 收款方式：刷卡／現金／未收款選了就存；轉帳要先填後五碼、按儲存才存
+$("bview").onchange=e=>{
+  const sel=e.target.closest("select[data-pay]");
+  if (!sel) return;
+
+  const id=sel.dataset.pay;
+  const bk=S.bookings.find(x=>String(x["預約編號"])===id);
+  const box=$("bview").querySelector(`[data-t5="${CSS.escape(id)}"]`);
+
+  if (sel.value==="轉帳") {
+    box.hidden=false;
+    box.querySelector("input").focus();
+    return;
+  }
+
+  box.hidden=true;
+  savePay(bk,sel.value,"",null,sel);
+};
+
+async function savePay(bk,method,last5,btn,sel) {
+  if (btn) btn.disabled=true;
+  try {
+    await api("setPayment",{id:bk["預約編號"],method,last5});
+    bk["付款方式"]=method;
+    bk["轉帳後五碼"]=method==="轉帳"?last5:"";
+    renderBookings();
+    toast(method==="轉帳"?`已記錄收款：轉帳（後五碼 ${last5}）`:method?`已記錄收款：${method}`:"已改為未收款");
+  } catch(err) {
+    toast(err.message);
+    if (btn) btn.disabled=false;
+    if (sel) sel.value=bk["付款方式"]||"";
+  }
+}
+
+/* 營業時間 */
+const H={ms:mStart(today()),sel:new Set(),pick:new Set(),extra:new Set()};
+
+function commonTimes() {
+  const c={};
+  S.hours.forEach(h=>{
+    if (h.slots) h.slots.split(",").forEach(t=>c[t]=(c[t]||0)+1);
+  });
+  const top=Object.keys(c).sort((a,b)=>c[b]-c[a]).slice(0,8);
+  return [...new Set([...top,...H.extra,...H.pick])].sort();
+}
+
+function renderHourList() {
+  const t=today(), rows=[];
+
+  for (let d=1;d<=mDays(H.ms);d++) {
+    const ds=dayOf(H.ms,d);
+    if (ds<t) continue;
+
+    const h=S.hours.find(x=>x.date===ds);
+    if (!h) continue;
+
+    const slots=h.slots?h.slots.split(","):[];
+
+    rows.push(`<div class="hl">
+      <div class="hd">${md(ds)}${dirty.has(ds)?' <span class="mute">（未儲存）</span>':""}</div>
+      <div class="chips">${slots.length
+        ? slots.map(s=>`<span class="chip x">${esc(s)}<button type="button" data-ds="${ds}" data-ts="${esc(s)}" aria-label="刪除 ${md(ds)} ${esc(s)}">×</button></span>`).join("")
+        : '<span class="mute">休息</span>'}</div>
+    </div>`);
+  }
+
+  $("hlist").innerHTML=rows.join("")||'<p class="mute none">這個月還沒有設定營業時間。</p>';
+}
+
+$("hlist").onclick=e=>{
+  const b=e.target.closest("button[data-ds]");
+  if (!b) return;
+
+  const ds=b.dataset.ds, ts=b.dataset.ts;
+  const booked=S.bookings.filter(x=>x["日期"]===ds&&x["時間"]===ts&&x["狀態"]!=="已取消");
+
+  if (booked.length && !confirm(`${md(ds)} ${ts} 已有 ${booked.length} 筆預約（${booked.map(x=>x["姓名"]).join("、")}）。\n刪除時段不會取消預約，仍要刪除嗎？`)) return;
+
+  const h=S.hours.find(x=>x.date===ds);
+  const left=h.slots.split(",").filter(x=>x!==ts).join(",");
+
+  dirty.set(ds,{date:ds,slots:left,note:null});
+  h.slots=left;
+  renderHours();
+  updBar();
+  toast(`已移除 ${md(ds)} ${ts}，記得按下方儲存`);
+};
+
+function renderHours() {
+  renderHourList();
+  const hm={};
+  S.hours.forEach(h=>hm[h.date]=h);
+  const t=today();
+
+  $("hlabel").textContent=mLabel(H.ms);
+  $("hp").disabled=H.ms<=mStart(t);
+
+  let g=WN.split("").map(c=>`<div class="wh">${c}</div>`).join("")
+    +"<div></div>".repeat(wd(H.ms));
+
+  for (let d=1;d<=mDays(H.ms);d++) {
+    const ds=dayOf(H.ms,d),h=hm[ds];
+    const n=h?(h.slots?h.slots.split(",").length:"休"):"";
+    g+=`<button class="c ${ds===t?"today":""} ${H.sel.has(ds)?"sel":""} ${dirty.has(ds)?"dy":""}" data-d="${ds}" ${ds<t?"disabled":""}><b>${d}</b><i>${n}</i></button>`;
+  }
+
+  $("hgrid").innerHTML=`<div class="grid">${g}</div>`;
+  $("hed").hidden=!H.sel.size;
+  $("hcount").textContent=`已選 ${H.sel.size} 天，請選擇時段`;
+  $("hchips").innerHTML=commonTimes().map(x=>`<button class="chip ${H.pick.has(x)?"on":""}" data-t="${x}">${x}</button>`).join("");
+}
+
+$("hp").onclick=()=>{
+  H.ms=addMonth(H.ms,-1);
+  renderHours();
+};
+$("hn").onclick=()=>{
+  H.ms=addMonth(H.ms,1);
+  renderHours();
+};
+
+$("hgrid").onclick=e=>{
+  const b=e.target.closest("button[data-d]");
+  if (!b) return;
+
+  const ds=b.dataset.d;
+  if (H.sel.has(ds)) H.sel.delete(ds);
+  else H.sel.add(ds);
+
+  if (H.sel.size===1) {
+    const h=S.hours.find(x=>x.date===[...H.sel][0]);
+    H.pick=new Set(h&&h.slots?h.slots.split(","):[]);
+  }
+  renderHours();
+};
+
+$("hsel").onclick=e=>{
+  const b=e.target.closest("button[data-s]");
+  if (!b) return;
+
+  const k=b.dataset.s,t=today();
+  H.sel.clear();
+
+  if (k!=="clear") {
+    for (let d=1;d<=mDays(H.ms);d++) {
+      const ds=dayOf(H.ms,d),w=wd(ds);
+      if (ds<t) continue;
+      if (k==="all"||(k==="wk"&&w>0&&w<6)||(k==="we"&&(w===0||w===6))) H.sel.add(ds);
     }
+  }
+  renderHours();
+};
 
-    var s = sh.getRange(row, cSlot);
+$("hchips").onclick=e=>{
+  const b=e.target.closest("button[data-t]");
+  if (!b) return;
+  const t=b.dataset.t;
+  if (H.pick.has(t)) H.pick.delete(t);
+  else H.pick.add(t);
+  renderHours();
+};
 
-    s.setNumberFormat('@');
-    s.setValue(slots);
+$("hAdd").onclick=()=>{
+  const v=$("hT").value;
+  if (!v) return toast("請先選一個時間");
+  H.extra.add(v);
+  H.pick.add(v);
+  renderHours();
+};
 
-    if (r.note !== null && r.note !== undefined) {
-      sh.getRange(row, cNote).setValue(safeText_(r.note));
-    }
+function applyHours(list) {
+  const s=list.sort().join(","),n=H.sel.size;
 
+  H.sel.forEach(ds=>{
+    dirty.set(ds,{date:ds,slots:s,note:null});
+    const ex=S.hours.find(h=>h.date===ds);
+    if (ex) ex.slots=s;
+    else S.hours.push({date:ds,slots:s,note:""});
+  });
+
+  H.sel.clear();
+  renderHours();
+  updBar();
+  toast(`已套用到 ${n} 天，記得按下方儲存`);
+}
+
+$("hApply").onclick=()=>H.pick.size?applyHours([...H.pick]):toast("請先選時段，或按「設為休息」");
+$("hOff").onclick=()=>applyHours([]);
+
+// 只刪除選到的時段，其他時段保留
+$("hDel").onclick=()=>{
+  if (!H.pick.size) return toast("請先點選要刪除的時段");
+
+  const del=[...H.pick].sort(), days=[...H.sel].sort();
+  const booked=S.bookings.filter(x=>H.sel.has(x["日期"])&&H.pick.has(x["時間"])&&x["狀態"]!=="已取消");
+
+  if (!confirm(`從所選的 ${days.length} 天刪除 ${del.join("、")}？`+
+    (booked.length?`\n\n其中有 ${booked.length} 筆預約（${booked.map(x=>x["姓名"]).join("、")}），刪除時段不會取消預約。`:""))) return;
+
+  let n=0;
+  days.forEach(ds=>{
+    const h=S.hours.find(x=>x.date===ds);
+    if (!h||!h.slots) return;
+    const left=h.slots.split(",").filter(t=>!H.pick.has(t)).join(",");
+    if (left===h.slots) return;
+    h.slots=left;
+    dirty.set(ds,{date:ds,slots:left,note:null});
     n++;
   });
 
-  return {
-    ok: true,
-    saved: n
-  };
+  del.forEach(t=>H.extra.delete(t));
+  H.pick.clear();
+  H.sel.clear();
+  renderHours();
+  updBar();
+  toast(n?`已從 ${n} 天刪除時段，記得按儲存`:"所選日期沒有這些時段");
+};
+
+$("hSave").onclick=()=>$("save").click();
+$("hUndo").onclick=async()=>{
+  if (!confirm("放棄還沒儲存的營業時間修改？")) return;
+  dirty.clear();
+  H.sel.clear();
+  await load();
+  toast("已放棄修改");
+};
+
+/* 服務項目 */
+let SF="all";
+const SK=["服務名稱","價格","課程分鐘","緩衝分鐘","狀態"];
+const svcNorm=a=>JSON.stringify(a.map(s=>SK.map(k=>String(s[k]??""))));
+
+function renderServices() {
+  const h=svc.map((s,i)=>{
+    if ((SF==="on"&&s["狀態"]!=="啟用")||(SF==="off"&&s["狀態"]!=="停用")) return "";
+
+    const f=(k,l)=>`<label>${l}<input type="number" inputmode="numeric" data-i="${i}" data-k="${k}" value="${esc(s[k])}"></label>`;
+    const onsite=isOnsite(s["價格"]);
+    const price=onsite
+      ? `<label>價格<input value="${esc(S.priceOnsite)}" disabled></label>`
+      : f("價格","價格");
+
+    return `<div class="card">
+      <input style="width:100%;font-weight:600" placeholder="服務名稱" data-i="${i}" data-k="服務名稱" value="${esc(s["服務名稱"])}">
+      <div class="f3">${price}${f("課程分鐘","服務分鐘")}${f("緩衝分鐘","緩衝分鐘")}</div>
+      <label class="lbl" style="margin:-4px 0 12px"><input type="checkbox" data-onsite="${i}" ${onsite?"checked":""}> 價格${esc(S.priceOnsite)}</label>
+      <div class="row sp">
+        <select data-i="${i}" data-k="狀態">
+          <option ${s["狀態"]==="啟用"?"selected":""}>啟用</option>
+          <option ${s["狀態"]==="停用"?"selected":""}>停用</option>
+        </select>
+        <button class="b g sm d" data-del="${i}">刪除</button>
+      </div>
+    </div>`;
+  }).join("");
+
+  $("slist").innerHTML=h||'<p class="mute">沒有符合的服務。</p>';
 }
 
-/* ---------- 服務項目 ---------- */
+$("slist").oninput=$("slist").onchange=e=>{
+  const ck=e.target.closest("input[data-onsite]");
+  if (ck) {
+    if (e.type!=="change") return;
+    const s=svc[+ck.dataset.onsite];
+    s["價格"]=ck.checked?"0":"";   // 預約端：價格 0 = 需現場評估
+    renderServices();
+    updBar();
+    return;
+  }
 
-function saveServices_(list) {
-  var t = readTable_('services');
-  var sh = t.sh;
+  const el=e.target.closest("[data-i]");
+  if (!el) return;
+  svc[+el.dataset.i][el.dataset.k]=el.value;
+  updBar();
+};
 
-  var keys = ['服務名稱', '價格', '課程分鐘', '緩衝分鐘', '狀態'];
+$("slist").onclick=e=>{
+  const b=e.target.closest("button[data-del]");
+  if (!b) return;
 
-  var cols = keys.map(function (k) {
-    return col_(t.headers, k);
+  const i=+b.dataset.del;
+  if (!confirm(`確定刪除「${svc[i]["服務名稱"]||"未命名服務"}」？\n已經存在的預約紀錄不受影響。`)) return;
+
+  svc.splice(i,1);
+  renderServices();
+  updBar();
+};
+
+$("sf").onclick=e=>{
+  const b=e.target.closest("button[data-f]");
+  if (!b) return;
+
+  SF=b.dataset.f;
+  document.querySelectorAll("#sf .pill").forEach(x=>{
+    x.classList.toggle("on",x===b);
+  });
+  renderServices();
+};
+
+$("sAdd").onclick=()=>{
+  svc.push({
+    "服務名稱":"",
+    "價格":"",
+    "課程分鐘":"",
+    "緩衝分鐘":"0",
+    "狀態":"啟用"
   });
 
-  // ---- 1. 先完整驗證，驗證失敗不會動到試算表 ----
-  var seen = {};
+  SF="all";
+  document.querySelectorAll("#sf .pill").forEach(x=>{
+    x.classList.toggle("on",x.dataset.f==="all");
+  });
 
-  list.forEach(function (s, i) {
-    var name = String(s['服務名稱'] || '').trim();
+  renderServices();
+  updBar();
+  window.scrollTo(0,document.body.scrollHeight);
+};
 
-    if (!name) {
-      throw new Error('第 ' + (i + 1) + ' 項缺少服務名稱');
-    }
+/* 會員：預留訂金、LINE 綁定、備註 */
+function renderMembers() {
+  const q=$("mq").value.trim().toLowerCase();
+  const qd=q.replace(/\D/g,"");
+  const list=S.members.filter(m=>!q
+    ||String(m["姓名"]).toLowerCase().includes(q)
+    ||(qd&&String(m["電話"]).replace(/\D/g,"").includes(qd)));
 
-    var key = name.toLowerCase();
+  $("mlist").innerHTML=list.length?list.map(m=>{
+    const n=S.bookings.filter(b=>pkey(b["電話"])===pkey(m["電話"])&&b["狀態"]!=="已取消").length;
+    const saved=money(m["預留訂金"]);
+    const draft=rsvDraft.has(m._row)?rsvDraft.get(m._row):String(saved);
+    const changed=rsvDraft.has(m._row)&&draft!==String(saved);
+    const bound=String(m["LINE UID"]||"").trim();
+    const badPhone=!normPhone(m["電話"]);
 
-    if (seen[key]) {
-      throw new Error(
-        '服務名稱重複：「' + name + '」（第 ' + seen[key] + ' 項與第 ' + (i + 1) + ' 項）'
-      );
-    }
+    return `<div class="card">
+      <div class="row sp">
+        <b>${esc(m["姓名"])}</b>
+        <span class="mute">預約 ${n} 次</span>
+      </div>
+      <div class="mute" style="margin-top:5px">
+        <a href="tel:${esc(fixPhone(m["電話"]))}">${esc(fixPhone(m["電話"]))}</a>
+        ${badPhone?'　<span class="unsaved">電話格式不正確</span>':""}
+        ${m["首次預約日期"]?`　首次 ${esc(m["首次預約日期"])}`:""}
+        　<span class="bind">${bound?"LINE 已綁定":"LINE 未綁定"}</span>
+      </div>
+      <div class="row sp" style="margin-top:12px">
+        <div><span class="mute">預留訂金</span><span class="credit">$${saved}</span></div>
+        <div class="row">
+          <label class="money"><span>$</span><input type="number" inputmode="numeric" min="0" step="1" data-rsvm="${m._row}" value="${esc(draft)}"></label>
+          <button class="b sm" data-rsvsave="${m._row}">儲存</button>
+        </div>
+      </div>
+      ${changed?'<div class="unsaved" style="text-align:right;margin-top:4px">還沒儲存</div>':""}
+      ${m["系統紀錄"]?`<div class="sysnote" style="white-space:pre-line;margin-top:8px">${esc(String(m["系統紀錄"]).trim().split("\n").slice(-3).join("\n"))}</div>`:""}
+      <textarea rows="2" data-r="${m._row}" placeholder="寫下備註，例如膚況、偏好、提醒事項…">${esc(m["備註"])}</textarea>
+    </div>`;
+  }).join(""):'<p class="mute">沒有符合的會員。</p>';
+}
 
-    seen[key] = i + 1;
-    s['服務名稱'] = name;
+$("mq").oninput=renderMembers;
 
-    ['價格', '課程分鐘', '緩衝分鐘'].forEach(function (k) {
-      // 價格可以是「需現場評估」
-      if (k === '價格' && String(s[k]).trim() === PRICE_ONSITE) {
-        s[k] = 0;   // 預約端：價格 0 = 需現場評估
+$("mlist").oninput=e=>{
+  const i=e.target.closest("input[data-rsvm]");
+  if (!i) return;
+  rsvDraft.set(+i.dataset.rsvm,i.value.trim());
+  const card=i.closest(".card");
+  const m=S.members.find(x=>x._row===+i.dataset.rsvm);
+  let hint=card.querySelector(".unsaved[data-h]");
+  const changed=i.value.trim()!==String(money(m["預留訂金"]));
+  if (changed&&!hint) {
+    i.closest(".row.sp").insertAdjacentHTML("afterend",'<div class="unsaved" data-h style="text-align:right;margin-top:4px">還沒儲存</div>');
+  } else if (!changed&&hint) hint.remove();
+};
+
+$("mlist").onchange=async e=>{
+  const t=e.target.closest("textarea[data-r]");
+  if (!t) return;
+
+  const m=S.members.find(x=>String(x._row)===t.dataset.r);
+  const note=t.value;
+
+  try {
+    await api("saveMember",{row:m._row,name:m["姓名"],phone:m["電話"],note});
+    m["備註"]=note;
+    toast("備註已儲存");
+  } catch(err) {
+    toast(err.message);
+  }
+};
+
+$("mlist").onclick=async e=>{
+  const b=e.target.closest("button[data-rsvsave]");
+  if (!b) return;
+
+  const row=+b.dataset.rsvsave;
+  const m=S.members.find(x=>x._row===row);
+  if (!m) return;
+
+  const amount=b.parentElement.querySelector("input[data-rsvm]").value.trim();
+  if (!/^\d+$/.test(amount)) return toast("預留訂金請輸入 0 以上的整數");
+
+  const before=money(m["預留訂金"]);
+  if (+amount===before) { rsvDraft.delete(row); renderMembers(); return toast("金額沒有變更"); }
+  if (!confirm(`${m["姓名"]} 的預留訂金 $${before} → $${amount}？`)) return;
+
+  b.disabled=true;
+  try {
+    await api("setMemberReserve",{row,name:m["姓名"],phone:m["電話"],amount});
+    rsvDraft.delete(row);
+    await load();
+    toast(`已儲存：${m["姓名"]} 預留訂金 $${amount}`);
+  } catch(err) {
+    toast(err.message);
+    b.disabled=false;
+  }
+};
+
+// 新增會員
+$("mHasRsv").onchange=()=>{
+  $("mRsvWrap").hidden=!$("mHasRsv").checked;
+  if ($("mHasRsv").checked&&!$("mRsv").value) $("mRsv").value=S.depositAmount;
+};
+
+$("mp").oninput=()=>{ $("mpErr").hidden=true; };
+$("mp").onblur=()=>{
+  const v=$("mp").value.trim();
+  if (!v) return;
+  const p=normPhone(v);
+  if (p) { $("mp").value=p; $("mpErr").hidden=true; }
+  else { $("mpErr").textContent="請輸入 09 開頭的 10 碼手機號碼"; $("mpErr").hidden=false; }
+};
+
+$("mAdd").onclick=async()=>{
+  const name=$("mn").value.trim();
+  const phone=normPhone($("mp").value);
+  const hasRsv=$("mHasRsv").checked;
+  const reserve=hasRsv?$("mRsv").value.trim():"0";
+
+  if (!name) return toast("請輸入姓名");
+  if (!phone) {
+    $("mpErr").textContent="請輸入 09 開頭的 10 碼手機號碼";
+    $("mpErr").hidden=false;
+    return $("mp").focus();
+  }
+  if (hasRsv&&!/^[1-9]\d*$/.test(reserve)) return toast("請輸入預留訂金金額");
+
+  const dup=memberOf(phone);
+  if (dup) return toast(`這個電話已經是會員了（${dup["姓名"]}）`);
+
+  const b=$("mAdd");
+  b.disabled=true;
+
+  try {
+    await api("addMember",{name,phone,reserve});
+    $("mn").value="";
+    $("mp").value="";
+    $("mRsv").value="";
+    $("mHasRsv").checked=false;
+    $("mRsvWrap").hidden=true;
+    await load();
+    toast(hasRsv?`已新增會員：${name}・預留訂金 $${reserve}`:`已新增會員：${name}`);
+  } catch(err) {
+    toast(err.message);
+  }
+
+  b.disabled=false;
+};
+
+/* 系統設定（只有萬用密碼登入看得到） */
+async function loadProps() {
+  try {
+    const j = await api("getProps");
+    renderProps(j.props);
+  } catch(e) {
+    toast(e.message);
+  }
+}
+
+function renderProps(list) {
+  $("plist").innerHTML = list.map(p=>`<div class="card" data-k="${esc(p.key)}">
+    <div class="row sp">
+      <b>${esc(p.label)}</b>
+      <span class="tag ${p.set?"t-已預約":"t-待確認"}">${p.set?"已設定"+(p.tail?" ••••"+esc(p.tail):""):"未設定"}</span>
+    </div>
+    <p class="mute" style="margin:6px 0 12px">${esc(p.hint)}</p>
+    <input type="password" data-f="val" style="width:100%;margin-bottom:12px" placeholder="貼上新的值（只會寫入，不會再顯示）" autocomplete="off">
+    <div class="row">
+      <button class="b sm" data-set="1">儲存</button>
+      ${p.set?'<button class="b g sm d" data-clr="1">清除</button>':""}
+    </div>
+  </div>`).join("");
+}
+
+$("plist").onclick = async e => {
+  const b = e.target.closest("button[data-set],button[data-clr]");
+  if (!b) return;
+
+  const card = b.closest("[data-k]");
+  const key = card.dataset.k;
+  const value = card.querySelector('[data-f="val"]').value.trim();
+  const clearing = !!b.dataset.clr;
+
+  if (!clearing && !value) return toast("請貼上要寫入的內容");
+  if (clearing && !confirm("確定清除這個設定？清除後相關通知會停止。")) return;
+
+  b.disabled = true;
+  try {
+    const j = await api(clearing ? "clearProp" : "setProp",{key,value});
+    renderProps(j.props);
+    toast(clearing ? "已清除" : "已寫入");
+  } catch(err) {
+    toast(err.message);
+    b.disabled = false;
+  }
+};
+
+$("sReset").onclick = async () => {
+  if (!confirm("確定把客戶的後台登入密碼重置為初始密碼 12345？\n\n客戶下次要用 12345 登入並修改密碼（需要試算表「後台設定」B1 的設定碼）。\n客戶目前的登入會被登出。")) return;
+
+  const b = $("sReset");
+  b.disabled = true;
+
+  try {
+    await api("resetStaffPassword");
+    toast("已重置，客戶可用初始密碼 12345 登入並修改");
+  } catch(e) {
+    toast(e.message);
+  }
+
+  b.disabled = false;
+};
+
+/* 儲存 */
+function updBar() {
+  const bar=$("bar"),b=$("save");
+  $("hSaveRow").hidden=!dirty.size;
+  $("hSave").textContent=`儲存營業時間（${dirty.size} 天）`;
+
+  if (tab==="hours"&&dirty.size) {
+    bar.hidden=false;
+    b.textContent=`儲存營業時間（${dirty.size} 天）`;
+  } else if (tab==="services"&&svcNorm(svc)!==svcNorm(S.services)) {
+    bar.hidden=false;
+    b.textContent="儲存服務項目";
+  } else {
+    bar.hidden=true;
+  }
+}
+
+$("save").onclick=async()=>{
+  const b=$("save");
+  b.disabled=true;
+
+  try {
+    if (tab==="hours") {
+      await api("saveHours",{rows:[...dirty.values()]});
+      dirty.clear();
+    } else {
+      if (!svc.length&&!confirm("服務項目會全部清空，確定嗎？")) {
+        b.disabled=false;
         return;
       }
 
-      var v = Number(s[k]);
-
-      if (s[k] === '' || s[k] === null || s[k] === undefined || isNaN(v) || v < 0) {
-        throw new Error(
-          '第 ' + (i + 1) + ' 項的「' + k + '」要填數字' +
-          (k === '價格' ? '，或勾選「' + PRICE_ONSITE + '」' : '')
-        );
-      }
-
-      s[k] = v;
-    });
-
-    if (['啟用', '停用'].indexOf(s['狀態']) < 0) {
-      throw new Error('第 ' + (i + 1) + ' 項的狀態只能是啟用或停用');
-    }
-  });
-
-  // ---- 2. 先寫入新資料（覆蓋舊資料），不先清空 ----
-  var oldLast = sh.getLastRow();
-
-  if (list.length) {
-    keys.forEach(function (k, j) {
-      sh.getRange(2, cols[j], list.length, 1)
-        .setValues(list.map(function (s) {
-          return [k === '服務名稱' ? safeText_(s[k]) : s[k]];
-        }));
-    });
-  }
-
-  // ---- 3. 最後才清掉多出來的舊列 ----
-  var firstExtra = list.length + 2;
-
-  if (oldLast >= firstExtra) {
-    keys.forEach(function (k, j) {
-      sh.getRange(firstExtra, cols[j], oldLast - firstExtra + 1, 1).clearContent();
-    });
-  }
-
-  SpreadsheetApp.flush();
-
-  return { ok: true, saved: list.length };
-}
-
-
-/* ---------- 訂金 ---------- */
-
-/** 這筆預約是否用預留訂金折抵（第 12 欄是「預留扣抵」）；回傳折抵金額 */
-function usedReserve_(b) {
-  return String(b[COL.bkLast5] || '').trim() === USED_RESERVE_MARK ? DEPOSIT_AMOUNT : 0;
-}
-
-/** 這筆預約收到的訂金金額（匯款填了後五碼，或用預留訂金折抵；都沒有就 0） */
-function bookingDeposit_(b) {
-  if (usedReserve_(b)) return DEPOSIT_AMOUNT;
-
-  return /^\d{5}$/.test(String(b[COL.bkLast5] || '').trim()) ? DEPOSIT_AMOUNT : 0;
-}
-
-/** 會員資料第 9 欄「系統紀錄」加一行（和預約端扣抵預留訂金的紀錄寫在同一欄） */
-function addMemberLog_(t, m, text) {
-  var c = col_(t.headers, COL.mLog);
-  var old = String(m[COL.mLog] || '').trim();
-  var line = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd') + ' ' + text;
-
-  t.sh.getRange(m._row, c).setValue(safeText_((old ? old + '\n' : '') + line));
-}
-
-/** 金額輸入檢查：0 以上的整數，不超過 MAX_RESERVE */
-function money_(v, label) {
-  var s = String(v === null || v === undefined ? '' : v).trim();
-
-  if (!/^\d+$/.test(s)) {
-    throw new Error((label || '金額') + '請輸入 0 以上的整數');
-  }
-
-  var n = Number(s);
-
-  if (n > MAX_RESERVE) {
-    throw new Error((label || '金額') + '超過上限 $' + MAX_RESERVE + '，請確認是否多打了 0');
-  }
-
-  return n;
-}
-
-/**
- * 把會員的預留訂金加減 delta，回傳新的金額。
- * 先檢查、後寫入：餘額不足或找不到會員時直接丟錯，不會寫到一半。
- */
-function adjustReserve_(phone, delta, reason) {
-  var t = readTable_('members');
-  var c = colOf_(t, COL.mReserve, true);
-  var m = memberByPhone_(t, phone);
-
-  if (!m) {
-    throw new Error('找不到電話 ' + phone + ' 的會員資料，請先到「會員資料」新增');
-  }
-
-  var cur = num_(m[COL.mReserve]);
-  var next = cur + delta;
-
-  if (next < 0) {
-    throw new Error(
-      m['姓名'] + ' 目前預留訂金只有 $' + cur + '，不夠扣 $' + (-delta) + '，請先到「會員資料」確認'
-    );
-  }
-
-  if (next > MAX_RESERVE) {
-    throw new Error('預留訂金會超過上限 $' + MAX_RESERVE + '，請確認金額');
-  }
-
-  if (delta) {
-    t.sh.getRange(m._row, c).setValue(next);
-    addMemberLog_(t, m, (reason || '後台調整') + '，預留訂金 ' + cur + ' → ' + next);
-  }
-
-  return { name: m['姓名'], before: cur, after: next };
-}
-
-/** 寫一格預約紀錄（欄位不存在時，required 決定要不要丟錯） */
-function setBkCell_(t, row, title, value, required) {
-  var c = colOf_(t, title, required);
-
-  if (c) t.sh.getRange(row._row, c).setValue(value);
-}
-
-/** 系統備註：加在既有內容後面，人工寫的「備註」欄不會被動到 */
-function addSysNote_(t, row, text) {
-  var c = colOf_(t, COL.bkSysNote, false);
-
-  if (!c || !text) return;
-
-  var stamp = Utilities.formatDate(new Date(), 'Asia/Taipei', 'MM/dd HH:mm');
-  var old = String(row[COL.bkSysNote] || '').trim();
-  var next = (old ? old + '\n' : '') + stamp + ' ' + text;
-
-  t.sh.getRange(row._row, c).setValue(safeText_(next));
-  row[COL.bkSysNote] = next;
-}
-
-function findBooking_(t, id) {
-  if (id === null || id === undefined || String(id) === '') {
-    throw new Error('缺少預約編號');
-  }
-
-  for (var i = 0; i < t.rows.length; i++) {
-    if (String(t.rows[i]['預約編號']) === String(id)) return t.rows[i];
-  }
-
-  throw new Error('找不到這筆預約，請重新整理後再試');
-}
-
-
-/* ---------- 預約狀態 ---------- */
-
-/**
- * @param depositAction 取消有訂金的預約時必填：轉預留訂金／折抵產品／不退還
- * @param notify        true 才發 LINE 通知給客人（後台勾選「通知客人」）
- *
- * 訂金連動：
- * - 取消並選「轉預留訂金」：這筆訂金加回會員的預留訂金
- * - 已取消 → 恢復：如果當初轉成預留訂金，會再扣回來
- * - 已完成 → 改回其他狀態：完成後預留的金額會從會員預留訂金扣回
- */
-function setStatus_(id, status, depositAction, notify) {
-  if ([STATUS_PENDING, STATUS_CONFIRM, STATUS_DONE, STATUS_CANCEL].indexOf(status) < 0) {
-    throw new Error('不允許的狀態');
-  }
-
-  var t = readTable_('bookings');
-  var row = findBooking_(t, id);
-  var prev = row['狀態'];
-
-  if (prev === status) return { ok: true };
-
-  var dep = bookingDeposit_(row);
-  var delta = 0;
-  var notes = [];
-  var cellWrites = [];
-
-  // 取消
-  if (status === STATUS_CANCEL && dep > 0) {
-    var act = String(depositAction || '');
-
-    if (DEPOSIT_ACTIONS.indexOf(act) < 0) {
-      throw new Error('這筆預約有訂金 $' + dep + '，請選擇訂金要轉預留訂金、折抵產品，或不退還');
-    }
-
-    if (act === '轉預留訂金') delta += dep;
-
-    notes.push('取消，訂金 $' + dep + (usedReserve_(row) ? '（使用預留訂金）' : '') + '：' + act);
-    cellWrites.push([COL.bkDepositAction, act, true]);
-  } else if (status === STATUS_CANCEL) {
-    notes.push('取消（沒有訂金）');
-  }
-
-  // 從已取消恢復
-  if (prev === STATUS_CANCEL) {
-    var pa = String(row[COL.bkDepositAction] || '').trim();
-
-    if (pa === '轉預留訂金' && dep > 0) {
-      delta -= dep;
-      notes.push('恢復預約，收回當初轉入的預留訂金 $' + dep);
-    } else {
-      notes.push('恢復預約' + (pa ? '（當初訂金：' + pa + '，請自行確認款項）' : ''));
-    }
-
-    if (pa) cellWrites.push([COL.bkDepositAction, '', false]);
-  }
-
-  // 從已完成改回其他狀態
-  if (prev === STATUS_DONE) {
-    var ra = String(row[COL.bkReserveAfter] || '').trim();
-
-    if (ra !== '') {
-      if (num_(ra) > 0) {
-        delta -= num_(ra);
-        notes.push('取消「已完成」，收回完成後預留的 $' + num_(ra));
-      }
-
-      cellWrites.push([COL.bkReserveAfter, '', false]);
-    }
-  }
-
-  // 先動預留訂金（不足會丟錯，此時還沒寫任何東西）
-  var rs = null;
-
-  if (delta) rs = adjustReserve_(row['電話'], delta, '預約 ' + row['預約編號'] + ' ' + status);
-
-  t.sh.getRange(row._row, col_(t.headers, '狀態')).setValue(status);
-
-  cellWrites.forEach(function (w) {
-    setBkCell_(t, row, w[0], w[1], w[2]);
-  });
-
-  if (rs) notes.push('會員預留訂金 $' + rs.before + ' → $' + rs.after);
-
-  addSysNote_(t, row, notes.join('；'));
-
-  var res = { ok: true };
-
-  if (rs) res.reserve = rs.after;
-
-  if (notify) {
-    var n = null;
-
-    if (status === STATUS_CONFIRM) n = notifyConfirm_(row);
-    else if (status === STATUS_DONE) n = notifyDone_(row);
-    else if (status === STATUS_CANCEL) n = notifyCancel_(row, dep, depositAction, rs);
-
-    if (n) {
-      res.notified = n.ok;
-      if (!n.ok) res.notifyError = n.error;
-    }
-  }
-
-  return res;
-}
-
-
-/* ---------- 更改時間（延期） ---------- */
-
-// 會占用時段的狀態（和預約端 CustomLogic.gs 的 OCCUPIED_STATUSES 一致）；也只有這兩種狀態可以改期
-var OCCUPIED_STATUSES = [STATUS_PENDING, STATUS_CONFIRM];
-
-function toMin_(t) {
-  var m = String(t).match(/^(\d{1,2}):(\d{2})$/);
-
-  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
-}
-
-/**
- * 服務的時長與緩衝，規則和預約端 getServices_／getServiceConfig_ 一致：
- * 只看啟用中的服務；找不到就用第一個啟用的服務，再沒有就用 60 分鐘。
- */
-function serviceConfigFinder_() {
-  var map = {};
-  var first = null;
-
-  readTable_('services').rows.forEach(function (s) {
-    var name = String(s['服務名稱'] || '').trim();
-    var duration = num_(s['課程分鐘']);
-
-    if (
-      !name ||
-      String(s['價格'] || '').trim() === '' ||
-      !(duration > 0) ||
-      String(s['狀態'] || '').trim() !== '啟用'
-    ) return;
-
-    map[name] = { duration: duration, buffer: num_(s['緩衝分鐘']) };
-    if (!first) first = map[name];
-  });
-
-  return function (name) {
-    return map[String(name || '').trim()] || first || { duration: 60, buffer: 0 };
-  };
-}
-
-/** 這筆預約要占用幾分鐘（第 13 欄「占用分鐘」優先，再加緩衝） */
-function blockMinutes_(b, cfgOf) {
-  var cfg = cfgOf(b['服務']);
-
-  return (num_(b['占用分鐘']) > 0 ? num_(b['占用分鐘']) : cfg.duration) + cfg.buffer;
-}
-
-/**
- * 某筆預約可以改到哪些時段：
- * 營業時間裡現在之後的時段，扣掉會和其他預約重疊的（自己原本的時段不算占用），也不列出原時段。
- * 回傳 [{ date: 'yyyy-MM-dd', times: ['10:00', …] }, …]，依日期排序。
- */
-function openSlotsFor_(row, bookings) {
-  var cfgOf = serviceConfigFinder_();
-  var block = blockMinutes_(row, cfgOf);
-  var now = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd HH:mm');
-  var today = now.slice(0, 10);
-  var current = normDate_(row['日期']) + ' ' + (normSlots_(row['時間'])[0] || '');
-  var busy = {};
-
-  bookings.forEach(function (b) {
-    if (b._row === row._row) return;
-    if (OCCUPIED_STATUSES.indexOf(String(b['狀態']).trim()) < 0) return;
-
-    var d = normDate_(b['日期']);
-    var start = toMin_(normSlots_(b['時間'])[0]);
-
-    if (!d || start === null) return;
-
-    (busy[d] = busy[d] || []).push({ start: start, end: start + blockMinutes_(b, cfgOf) });
-  });
-
-  var seen = {};
-  var days = [];
-
-  readTable_('hours').rows.forEach(function (h) {
-    var d = normDate_(h['日期']);
-
-    // 同一天有兩列時以第一列為準（和預約端一致）
-    if (!d || d < today || seen[d]) return;
-
-    seen[d] = true;
-
-    var times = normSlots_(h['預約時段']).filter(function (t, i, all) {
-      var key = d + ' ' + t;
-      var s = toMin_(t);
-
-      if (all.indexOf(t) !== i || key <= now || key === current) return false;
-
-      return !(busy[d] || []).some(function (x) {
-        return s < x.end && x.start < s + block;
+      await api("saveServices",{
+        list:svc.map(s=>Object.fromEntries(SK.map(k=>[k,s[k]])))
       });
-    }).sort();
-
-    if (times.length) days.push({ date: d, times: times });
-  });
-
-  return days.sort(function (a, b) { return a.date < b.date ? -1 : 1; });
-}
-
-function requireReschedulable_(row) {
-  if (OCCUPIED_STATUSES.indexOf(String(row['狀態']).trim()) < 0) {
-    throw new Error('只有「待確認」或「已預約」的預約可以更改時間');
-  }
-}
-
-function getOpenSlots_(id) {
-  var t = readTable_('bookings');
-  var row = findBooking_(t, id);
-
-  requireReschedulable_(row);
-
-  return { ok: true, days: openSlotsFor_(row, t.rows) };
-}
-
-/**
- * 更改預約時間。寫入前會重新檢查時段，避免選的時候剛好被別人約走。
- * 狀態、訂金、收款紀錄都不變；原時段會自動釋出。
- */
-function reschedule_(id, date, time) {
-  var d = normDate_(date);
-  var tm = normSlots_(time)[0] || '';
-
-  if (!d || !tm) throw new Error('請選擇新的日期與時間');
-
-  var t = readTable_('bookings');
-  var row = findBooking_(t, id);
-
-  requireReschedulable_(row);
-
-  var open = openSlotsFor_(row, t.rows).some(function (x) {
-    return x.date === d && x.times.indexOf(tm) >= 0;
-  });
-
-  if (!open) throw new Error('這個時段已經不能預約了，請重新選擇');
-
-  var from = { date: normDate_(row['日期']), time: normSlots_(row['時間'])[0] || '' };
-
-  // 日期（第 2 欄）、時間（第 3 欄）相鄰，一次寫入，不會只改到一半
-  t.sh.getRange(row._row, col_(t.headers, '日期'), 1, 2).setValues([[d, tm]]);
-  addSysNote_(t, row, '更改時間：' + from.date + ' ' + from.time + ' → ' + d + ' ' + tm);
-
-  SpreadsheetApp.flush();
-
-  return { ok: true, from: from, date: d, time: tm };
-}
-
-/** 改期完成後，管理員選擇「通知客人」才會呼叫 */
-function notifyRescheduleById_(r) {
-  var row = findBooking_(readTable_('bookings'), r.id);
-
-  requireReschedulable_(row);
-
-  var n = notifyReschedule_(row, normDate_(r.fromDate), normSlots_(r.fromTime)[0] || '');
-
-  return n.ok ? { ok: true, notified: true } : { ok: true, notified: false, notifyError: n.error };
-}
-
-
-/**
- * 課程完成後：設定這筆預約轉成「下次預留訂金」的金額。
- * amount = 0 代表不預留。可重複修改，只會補差額，不會重複加。
- */
-function saveReserve_(r) {
-  var amount = money_(r.amount, '預留訂金');
-  var t = readTable_('bookings');
-  var row = findBooking_(t, r.id);
-
-  if (row['狀態'] !== STATUS_DONE) {
-    throw new Error('要先把預約標記為「已完成」，才能設定預留訂金');
-  }
-
-  colOf_(t, COL.bkReserveAfter, true);
-
-  var old = String(row[COL.bkReserveAfter] || '').trim();
-  var oldAmt = old === '' ? 0 : num_(old);
-  var delta = amount - oldAmt;
-
-  if (old !== '' && delta === 0) {
-    return { ok: true, unchanged: true };
-  }
-
-  var rs = adjustReserve_(row['電話'], delta, '預約 ' + row['預約編號'] + ' 完成後預留');
-
-  setBkCell_(t, row, COL.bkReserveAfter, amount, true);
-  addSysNote_(
-    t,
-    row,
-    (amount > 0 ? '完成後預留訂金 $' + amount : '完成後不預留訂金') +
-      (delta ? '；會員預留訂金 $' + rs.before + ' → $' + rs.after : '')
-  );
-
-  var res = { ok: true, reserve: rs.after };
-
-  if (r.notify === true && amount > 0 && delta > 0) {
-    var n = notifyReserve_(row, amount, rs.after);
-
-    res.notified = n.ok;
-    if (!n.ok) res.notifyError = n.error;
-  }
-
-  return res;
-}
-
-
-/**
- * 填寫收款方式（刷卡／現金／轉帳；空字串＝未收款）。
- * 轉帳一定要填後五碼；改成其他方式時清掉後五碼。
- */
-function setPayment_(id, method, last5) {
-  method = String(method || '');
-  last5 = String(last5 || '').replace(/\s/g, '');
-
-  if (method && PAY_METHODS.indexOf(method) < 0) {
-    throw new Error('不允許的付款方式');
-  }
-
-  if (method === '轉帳' && !/^\d{5}$/.test(last5)) {
-    throw new Error('請輸入轉帳帳號後五碼（5 位數字）');
-  }
-
-  var t = readTable_('bookings');
-  var row = findBooking_(t, id);
-
-  if (method === '轉帳') colOf_(t, COL.bkPayLast5, true);
-
-  setBkCell_(t, row, COL.bkPay, method, true);
-
-  var c = colOf_(t, COL.bkPayLast5, false);
-
-  if (c) {
-    var cell = t.sh.getRange(row._row, c);
-
-    cell.setNumberFormat('@');   // 後五碼開頭可能是 0
-    cell.setValue(method === '轉帳' ? last5 : '');
-  }
-
-  return { ok: true };
-}
-
-
-/* ---------- LINE 通知 ---------- */
-
-function dateText_(s) {
-  var n = normDate_(s);
-
-  if (!n) return String(s || '');
-
-  var d = n.split('-');
-  var wd = '日一二三四五六'[new Date(Date.UTC(+d[0], +d[1] - 1, +d[2])).getUTCDay()];
-
-  return d[0] + '/' + d[1] + '/' + d[2] + '（' + wd + '）';
-}
-
-function priceText_(p) {
-  var s = String(p === null || p === undefined ? '' : p).trim();
-
-  if (!s) return '—';
-  if (s === PRICE_ONSITE || num_(s) === 0) return PRICE_ONSITE;
-
-  return /^[\d,.]+$/.test(s) ? 'NT$ ' + s : s;
-}
-
-/** 推播一張卡片：標題＋欄位表＋底部小字。回傳 { ok, error } */
-function pushCard_(uid, altText, title, rows, footnote) {
-  var token = PropertiesService.getScriptProperties().getProperty('LINE_TOKEN');
-
-  uid = String(uid || '').trim();
-
-  if (!token) return { ok: false, error: '尚未設定 LINE_TOKEN' };
-  if (!uid) return { ok: false, error: '這筆預約沒有 LINE UID' };
-
-  var bubble = {
-    type: 'bubble',
-    size: 'mega',
-    header: {
-      type: 'box',
-      layout: 'vertical',
-      backgroundColor: FLEX.primary,
-      paddingAll: '24px',
-      contents: [
-        { type: 'text', text: STUDIO_NAME, size: 'sm', color: FLEX.lightAccent, weight: 'bold' },
-        { type: 'text', text: title, size: 'xl', weight: 'bold', color: FLEX.light, margin: '8px', wrap: true }
-      ]
-    },
-    body: {
-      type: 'box',
-      layout: 'vertical',
-      backgroundColor: FLEX.background,
-      paddingTop: '20px',
-      paddingBottom: '20px',
-      paddingStart: '24px',
-      paddingEnd: '24px',
-      spacing: 'md',
-      contents: [{ type: 'separator', color: FLEX.line }].concat(
-        rows.map(function (r) {
-          return {
-            type: 'box',
-            layout: 'baseline',
-            spacing: 'sm',
-            contents: [
-              { type: 'text', text: String(r[0]), size: 'sm', color: FLEX.label, flex: 2, wrap: true },
-              { type: 'text', text: String(r[1]), size: 'sm', color: FLEX.text, flex: 5, wrap: true }
-            ]
-          };
-        })
-      ).concat([
-        { type: 'separator', color: FLEX.line, margin: 'md' },
-        { type: 'text', text: footnote, size: 'xs', color: FLEX.label, wrap: true, margin: 'md' }
-      ])
-    },
-    styles: {
-      header: { backgroundColor: FLEX.primary },
-      body: { backgroundColor: FLEX.background }
-    }
-  };
-
-  var resp;
-
-  try {
-    resp = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
-      method: 'post',
-      contentType: 'application/json',
-      headers: { Authorization: 'Bearer ' + token },
-      payload: JSON.stringify({
-        to: uid,
-        messages: [{ type: 'flex', altText: altText, contents: bubble }]
-      }),
-      muteHttpExceptions: true
-    });
-  } catch (err) {
-    return { ok: false, error: 'LINE 發送失敗：' + String(err.message || err) };
-  }
-
-  if (resp.getResponseCode() >= 200 && resp.getResponseCode() < 300) {
-    return { ok: true };
-  }
-
-  var msg = '';
-
-  try { msg = JSON.parse(resp.getContentText()).message; } catch (e) {}
-
-  return { ok: false, error: 'LINE 回應 ' + resp.getResponseCode() + (msg ? '：' + msg : '') };
-}
-
-function bookingRows_(b) {
-  return [
-    ['日期', dateText_(b['日期'])],
-    ['時間', normSlots_(b['時間'])[0] || String(b['時間'] || '')],
-    ['服務', String(b['服務'] || '')]
-  ];
-}
-
-function notifyConfirm_(b) {
-  var rows = bookingRows_(b);
-  var dep = bookingDeposit_(b);
-
-  rows.push(['費用', priceText_(b['價格'])]);
-
-  if (dep > 0) {
-    rows.push(['訂金', (usedReserve_(b) ? '使用預留訂金 ' : '已收 ') + '$' + dep]);
-  }
-
-  return pushCard_(
-    b[COL.uid],
-    '你的預約已確認：' + dateText_(b['日期']) + ' ' + rows[1][1],
-    '預約已確認',
-    rows,
-    '期待見到你。如需更改時間，請直接回覆此訊息。\n' + DEPOSIT_NOTICE
-  );
-}
-
-function notifyDone_(b) {
-  return pushCard_(
-    b[COL.uid],
-    '本次服務已完成｜' + STUDIO_NAME,
-    '本次服務已完成',
-    bookingRows_(b),
-    '謝謝你今天的光臨，期待下次見面。'
-  );
-}
-
-function notifyCancel_(b, dep, action, rs) {
-  var rows = bookingRows_(b);
-
-  if (dep > 0) {
-    rows.push([
-      '訂金',
-      action === '轉預留訂金'
-        ? '$' + dep + ' 已轉為預留訂金' + (rs ? '（目前 $' + rs.after + '）' : '')
-        : action === '折抵產品'
-          ? '$' + dep + ' 折抵產品'
-          : '$' + dep + ' 不退還'
-    ]);
-  }
-
-  return pushCard_(
-    b[COL.uid],
-    '預約已取消｜' + STUDIO_NAME,
-    '預約已取消',
-    rows,
-    '如需重新預約，歡迎再次從選單預約。\n' + DEPOSIT_NOTICE
-  );
-}
-
-function notifyReschedule_(b, fromDate, fromTime) {
-  var rows = bookingRows_(b);
-  var pending = String(b['狀態']).trim() === STATUS_PENDING;
-
-  rows[0][0] = '新日期';
-  rows[1][0] = '新時間';
-
-  if (fromDate) rows.unshift(['原時間', dateText_(fromDate) + ' ' + fromTime]);
-
-  return pushCard_(
-    b[COL.uid],
-    '預約時間已更改：' + dateText_(b['日期']) + ' ' + (normSlots_(b['時間'])[0] || ''),
-    '預約時間已更改',
-    rows,
-    (pending
-      ? '訂金確認後會再通知你預約成立。'
-      : '原本的訂金會沿用到新的時間。') +
-      '如果新的時間不方便，請直接回覆此訊息。\n' + DEPOSIT_NOTICE
-  );
-}
-
-function notifyReserve_(b, amount, total) {
-  return pushCard_(
-    b[COL.uid],
-    '已為你保留訂金 $' + amount + '｜' + STUDIO_NAME,
-    '已為你保留訂金',
-    [
-      ['本次預留', '$' + amount],
-      ['目前預留', '$' + total]
-    ],
-    '下次預約時可以直接使用預留訂金，不用另外匯款。\n' + DEPOSIT_NOTICE
-  );
-}
-
-
-/* ---------- 會員備註 ---------- */
-
-function saveMember_(r) {
-  var t = readTable_('members');
-  var cNote = col_(t.headers, '備註');
-
-  for (var i = 0; i < t.rows.length; i++) {
-    var m = t.rows[i];
-
-    if (
-      m._row === Number(r.row) &&
-      String(m['電話']) === String(r.phone) &&
-      String(m['姓名']) === String(r.name)
-    ) {
-      t.sh.getRange(m._row, cNote).setValue(safeText_(r.note));
-
-      return { ok: true };
-    }
-  }
-
-  throw new Error('會員資料已有變動，請重新整理後再試');
-}
-
-/* ---------- 共用：電話、數字、欄位 ---------- */
-
-// 只留數字、去掉國碼 886 與開頭的 0，用來比對電話
-function phoneKey_(phone) {
-  var d = String(phone === null || phone === undefined ? '' : phone).replace(/\D/g, '');
-
-  if (d.indexOf('886') === 0 && d.length >= 11) d = d.slice(3);
-
-  return d.replace(/^0+/, '');
-}
-
-// 顯示值可能帶千分位（7,400），先清掉再轉數字
-function num_(v) {
-  return Number(String(v === null || v === undefined ? '' : v).replace(/[^\d.\-]/g, '')) || 0;
-}
-
-function toInt_(v) {
-  return Math.max(0, Math.floor(num_(v)));
-}
-
-/** 用標題找欄位（1 起算）；required 為 true 時找不到就丟錯 */
-function colOf_(t, title, required) {
-  var i = t.headers.indexOf(title);
-
-  if (i < 0) {
-    if (required) {
-      throw new Error(
-        '「' + t.sh.getName() + '」缺少「' + title + '」欄位，請先在 Apps Script 手動執行一次 setupMiyanliSheets'
-      );
     }
 
-    return 0;
+    await load();
+    toast("已儲存");
+  } catch(e) {
+    toast(e.message);
   }
 
-  return i + 1;
+  b.disabled=false;
+  updBar();
+};
+
+function renderAll() {
+  renderBookings();
+  renderHours();
+  renderServices();
+  renderMembers();
+  updBar();
 }
-
-function findMemberRow_(t, r) {
-  for (var i = 0; i < t.rows.length; i++) {
-    var m = t.rows[i];
-
-    if (
-      m._row === Number(r.row) &&
-      String(m['電話']) === String(r.phone) &&
-      String(m['姓名']) === String(r.name)
-    ) {
-      return m;
-    }
-  }
-
-  throw new Error('會員資料已有變動，請重新整理後再試');
-}
-
-/* ---------- 會員：電話檢查、預留訂金、新增會員 ---------- */
-
-/**
- * 電話統一格式：去掉空白、橫線、括號，+886／886 換成 0。
- * 只接受台灣手機 09 開頭 10 碼；不合格回傳空字串。
- */
-function normPhone_(raw) {
-  var p = String(raw === null || raw === undefined ? '' : raw).replace(/[\s\-()（）]/g, '');
-
-  if (p.indexOf('+886') === 0) p = '0' + p.slice(4);
-  else if (/^886\d{9}$/.test(p)) p = '0' + p.slice(3);
-  else if (/^9\d{8}$/.test(p)) p = '0' + p;   // 試算表吃掉開頭 0 的舊資料
-
-  return /^09\d{8}$/.test(p) ? p : '';
-}
-
-function memberByPhone_(t, phone) {
-  var key = phoneKey_(phone);
-
-  if (!key) return null;
-
-  for (var i = 0; i < t.rows.length; i++) {
-    if (phoneKey_(t.rows[i]['電話']) === key) return t.rows[i];
-  }
-
-  return null;
-}
-
-/** 手動修改會員的預留訂金（直接設定為輸入的金額） */
-function setMemberReserve_(r) {
-  var amount = money_(r.amount, '預留訂金');
-  var t = readTable_('members');
-  var c = colOf_(t, COL.mReserve, true);
-  var m = findMemberRow_(t, r);
-  var before = num_(m[COL.mReserve]);
-
-  if (amount === before) return { ok: true, before: before, reserve: amount };
-
-  t.sh.getRange(m._row, c).setValue(amount);
-  addMemberLog_(t, m, '後台修改預留訂金 ' + before + ' → ' + amount);
-
-  return { ok: true, before: before, reserve: amount };
-}
-
-/**
- * 後台手動新增會員（舊客人建檔用）。
- * LINE UID 先留空，客人下次用 LINE 預約、電話與姓名都對上時，預約端會自動寫入。
- */
-function addMember_(r) {
-  var name = String(r.name || '').trim();
-  var phone = normPhone_(r.phone);
-  var reserve = r.reserve === undefined || r.reserve === '' ? 0 : money_(r.reserve, '預留訂金');
-
-  if (!name) throw new Error('請輸入姓名');
-  if (name.length > 30) throw new Error('姓名太長了');
-  if (!phone) throw new Error('電話格式不正確，請輸入 09 開頭的 10 碼手機號碼');
-
-  var t = readTable_('members');
-  var dup = memberByPhone_(t, phone);
-
-  if (dup) {
-    throw new Error('這個電話已經是會員了（' + dup['姓名'] + '），請直接在下方名單修改');
-  }
-
-  // 依預約端 addMember_ 的欄位順序寫入；LINE UID 留空，客人下次用 LINE 預約時自動綁定
-  var next = t.sh.getLastRow() + 1;
-  var log = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd') +
-    ' 後台建檔' + (reserve ? '，預留訂金 ' + reserve : '');
-
-  t.sh.getRange(next, 2).setNumberFormat('@');   // 電話：保留開頭的 0
-  t.sh.getRange(next, 1, 1, 9).setValues([[
-    safeText_(name),
-    phone,
-    '',
-    '',
-    '',
-    new Date(),
-    '',
-    reserve,
-    log
-  ]]);
-
-  return { ok: true, phone: phone };
-}
-
-
-/* ---------- 身分檢查：只有萬用密碼登入的 session 才能用「系統設定」 ---------- */
-
-function requireMaster_(r) {
-  if (!isTestSession_(r)) {
-    throw fail_('只有使用萬用密碼（TEST_PASSWORD）登入才能使用系統設定', 'FORBIDDEN');
-  }
-}
-
-
-/* ---------- 系統設定：管理員寫入指令碼屬性 ---------- */
-
-/*
- * 只能寫入 EDITABLE_PROPS 白名單內的屬性，而且：
- * - 值只能寫入、不會再回傳（畫面只顯示「已設定」與最後 4 碼）
- * - 只有萬用密碼（TEST_PASSWORD）登入的 session 能用；客戶登入看不到、呼叫也會被擋
- * 注意：這裡只能改「後台這個專案」的指令碼屬性；
- * 前台專案（CHANNEL_ACCESS_TOKEN 等）是另一個 GAS 專案，要在它自己的專案設定裡改。
- */
-
-function getProps_() {
-  var p = PropertiesService.getScriptProperties();
-
-  return {
-    ok: true,
-    props: EDITABLE_PROPS.map(function (d) {
-      var v = p.getProperty(d.key) || '';
-
-      return {
-        key: d.key,
-        label: d.label,
-        hint: d.hint,
-        set: !!v,
-        tail: (v && !d.noTail) ? v.slice(-4) : ''
-      };
-    })
-  };
-}
-
-function propDef_(key) {
-  for (var i = 0; i < EDITABLE_PROPS.length; i++) {
-    if (EDITABLE_PROPS[i].key === key) return EDITABLE_PROPS[i];
-  }
-
-  throw new Error('不允許修改這個設定');
-}
-
-
-function setProp_(r) {
-  var def = propDef_(String(r.key || ''));
-
-  requireMaster_(r);
-
-  var v = String(r.value || '').trim();
-
-  if (v.length < 8 || v.length > 2000 || /\s/.test(v)) {
-    throw new Error('內容格式不正確（不可有空白或換行，長度至少 8 個字元）');
-  }
-
-  PropertiesService.getScriptProperties().setProperty(def.key, v);
-
-  return getProps_();
-}
-
-function clearProp_(r) {
-  var def = propDef_(String(r.key || ''));
-
-  requireMaster_(r);
-
-  PropertiesService.getScriptProperties().deleteProperty(def.key);
-
-  return getProps_();
-}
-
-
-/* ---------- 第一次部署：補欄位 ---------- */
-
-/**
- * 在 Apps Script 編輯器手動執行一次（可重複執行，不會覆蓋已存在的資料）：
- * - 預約紀錄第 14 欄之後補「系統備註」「付款方式」「轉帳後五碼」「訂金處理」「完成後預留」
- * - 預約紀錄 1~13 欄、會員資料 1~9 欄的標題如果是空白就補上（不會改你原本寫的標題）
- * - 電話欄設為純文字（開頭的 0 不會消失）
- */
-function setupMiyanliSheets() {
-  var ss = getSpreadsheet_();
-
-  function need(name) {
-    var sh = ss.getSheetByName(name);
-
-    if (!sh) throw new Error('找不到分頁：' + name);
-
-    return sh;
-  }
-
-  function headers(sh) {
-    var lc = sh.getLastColumn();
-
-    return lc
-      ? sh.getRange(1, 1, 1, lc).getValues()[0].map(function (h) { return String(h).trim(); })
-      : [];
-  }
-
-  // 只在固定欄位之後找／新增，避免和預約端的 1~13 欄撞在一起
-  function ensureHeader(sh, title, after) {
-    var h = headers(sh);
-
-    if (h.slice(after).indexOf(title) >= 0) return;
-
-    sh.getRange(1, Math.max(h.length, after) + 1).setValue(title);
-  }
-
-  var bk = need(SHEETS.bookings);
-
-  // 固定欄位第一列沒寫標題的，補上（只補空白格，不改你原本的標題）
-  function fillFixedHeaders(sh, key) {
-    FIXED[key].forEach(function (title, i) {
-      var c = sh.getRange(1, i + 1);
-      if (!String(c.getValue()).trim()) c.setValue(title);
-    });
-  }
-
-  fillFixedHeaders(bk, 'bookings');
-
-  [COL.bkSysNote, COL.bkPay, COL.bkPayLast5, COL.bkDepositAction, COL.bkReserveAfter].forEach(function (t) {
-    ensureHeader(bk, t, FIXED.bookings.length);
-  });
-
-  var mem = need(SHEETS.members);
-
-  fillFixedHeaders(mem, 'members');
-
-  // 電話欄設為純文字（會員第 2 欄、預約第 7 欄）
-  mem.getRange(2, 2, mem.getMaxRows() - 1, 1).setNumberFormat('@');
-  bk.getRange(2, 7, bk.getMaxRows() - 1, 1).setNumberFormat('@');
-
-  SpreadsheetApp.flush();
-
-  console.log('已完成：預約紀錄與會員資料欄位已補齊');
-}
-
-
-/* ---------- 權限授權 ---------- */
-
-/**
- * 新增權限後，在 Apps Script 編輯器手動執行一次。
- */
-function authorize_() {
-  getSpreadsheet_();
-
-  UrlFetchApp.fetch('https://api.line.me/v2/bot/info', { muteHttpExceptions: true });
-}
+</script>
+</body>
+</html>
