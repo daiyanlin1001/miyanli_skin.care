@@ -720,7 +720,8 @@
 
     document.getElementById('prevMonth').addEventListener('click', function () {
 
-      calendarViewDate.setMonth(calendarViewDate.getMonth() - 1);
+      // 固定到 1 號再換月，避免 29～31 日開頁時跳過天數較少的月份（例如 2 月）
+      calendarViewDate.setMonth(calendarViewDate.getMonth() - 1, 1);
 
       renderCalendar();
 
@@ -728,7 +729,7 @@
 
     document.getElementById('nextMonth').addEventListener('click', function () {
 
-      calendarViewDate.setMonth(calendarViewDate.getMonth() + 1);
+      calendarViewDate.setMonth(calendarViewDate.getMonth() + 1, 1);
 
       renderCalendar();
 
